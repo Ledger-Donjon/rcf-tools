@@ -1,0 +1,10 @@
+# Scan data must not be committed: it shows internal devices.
+*.RCF
+*.rcf
+*.npz
+decoded/
+scans/
+# Python
+__pycache__/
+*.pyc
+.venv/

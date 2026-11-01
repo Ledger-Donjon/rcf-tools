@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>RCF viewer</title>
+<style>
+/* Fully self-contained: no network access needed, so the file also works offline. */
+:root {
+  --bg: #e7ebef; --panel: #f7f9fb; --ink: #1c2733; --muted: #586572; --line: #c9d1d9;
+  --accent: #b86e00; --accent-ink: #ffffff; --stage: #3a424b; --warn-bg: #fff2d9; --warn-ink: #7a4800;
+  --sel: #dfe6ed; --roi: #ffb000;
+  color-scheme: light; box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #12181e; --panel: #1b232b; --ink: #e2e8ee; --muted: #94a1ad; --line: #2d3843;
+    --accent: #f0a83a; --accent-ink: #1b1200; --stage: #0b0f13; --warn-bg: #3a2a0c; --warn-ink: #ffd590; --sel: #26313c;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #12181e; --panel: #1b232b; --ink: #e2e8ee; --muted: #94a1ad; --line: #2d3843;
+  --accent: #f0a83a; --accent-ink: #1b1200; --stage: #0b0f13; --warn-bg: #3a2a0c; --warn-ink: #ffd590; --sel: #26313c;
+  color-scheme: dark;
+}
+*, *::before, *::after { box-sizing: inherit; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg); color: var(--ink);
+  font: 14px/1.45 "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.app { display: grid; grid-template-columns: 300px 1fr 300px; grid-template-rows: minmax(0, 1fr); height: 100%; }
+aside { background: var(--panel); border-right: 1px solid var(--line); padding: 16px; overflow-y: auto; }
+aside.right { border-right: 0; border-left: 1px solid var(--line); }
+aside.left { display: flex; flex-direction: column; gap: 10px; }
+h1 { font-size: 17px; font-weight: 600; margin: 0; }
+h2 { font-size: 13px; font-weight: 600; margin: 20px 0 8px; color: var(--muted); }
+p.hint { color: var(--muted); margin: 0; font-size: 13px; }
+button, select, input[type=text], input[type=search] {
+  font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 6px; padding: 6px 10px;
+}
+button { cursor: pointer; }
+button:hover { border-color: var(--muted); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 500; }
+button[aria-pressed="true"] { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.seg { display: inline-flex; }
+.seg button { border-radius: 0; }
+.seg button:first-child { border-radius: 6px 0 0 6px; }
+.seg button:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+
+/* Explorer tree */
+.tree { flex: 1; overflow-y: auto; margin: 0 -8px; padding: 0 8px; min-height: 120px; font-size: 13px; }
+.tree details { margin-left: 10px; }
+.tree > details, .tree > ul { margin-left: 0; }
+.tree summary { cursor: pointer; padding: 3px 4px; border-radius: 4px; }
+.tree summary:hover { background: var(--sel); }
+.tree summary .count { color: var(--muted); margin-left: 6px; font-size: 12px; }
+.tree ul { list-style: none; margin: 0 0 0 14px; padding: 0; }
+.tree li button {
+  display: flex; gap: 8px; align-items: baseline; width: 100%; text-align: left;
+  border: 0; background: transparent; border-radius: 4px; padding: 3px 6px;
+}
+.tree li button:hover { background: var(--sel); }
+.tree li button[aria-current="true"] { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
+.tree .when { white-space: nowrap; }
+.tree .tag { color: var(--muted); font-size: 11.5px; margin-left: auto; white-space: nowrap; }
+.tree .other { color: var(--muted); }
+.tree .err .when { color: var(--warn-ink); }
+.tree .empty-msg { color: var(--muted); padding: 4px; }
+
+label.field { display: block; margin: 8px 0; font-size: 13px; }
+label.field span { display: flex; justify-content: space-between; color: var(--muted); }
+input[type=range] { width: 100%; accent-color: var(--accent); }
+select, input[type=search] { width: 100%; }
+main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.toolbar { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; align-items: center; }
+.toolbar .spacer { flex: 1; }
+.current { padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--line); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.current .name { font-weight: 500; word-break: break-all; }
+.current .meta { color: var(--muted); font-size: 13px; }
+.stage { flex: 1; overflow: auto; background: var(--stage); position: relative; }
+.stage.drag { outline: 3px dashed var(--accent); outline-offset: -10px; }
+.canvas-wrap { position: relative; display: inline-block; margin: 16px; }
+canvas { display: block; image-rendering: pixelated; }
+#overlay { position: absolute; inset: 0; cursor: crosshair; touch-action: none; }
+.canvas-wrap[data-tool="pan"] #overlay { cursor: grab; touch-action: pan-x pan-y; }
+.canvas-wrap[data-tool="pan"].panning #overlay { cursor: grabbing; }
+.empty { position: absolute; inset: 0; display: grid; place-items: center; color: #c9d1d9; text-align: center; padding: 24px; }
+.empty strong { display: block; font-size: 18px; font-weight: 500; color: #fff; margin-bottom: 6px; }
+.warn { background: var(--warn-bg); color: var(--warn-ink); padding: 8px 12px; font-size: 13px; }
+dl.readout { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; font-size: 13px; }
+dl.readout dt { color: var(--muted); }
+dl.readout dd { margin: 0; text-align: right; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td { text-align: right; padding: 4px 4px; border-bottom: 1px solid var(--line); }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--muted); font-weight: 500; }
+.table-wrap { overflow-x: auto; }
+.legend { height: 10px; border-radius: 3px; margin-top: 6px; }
+.legend-scale { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
+.mobile-only { display: none; }
+@media (max-width: 900px) {
+  .app { grid-template-columns: 1fr; grid-template-rows: none; height: auto; }
+  aside { border: 0; border-top: 1px solid var(--line); }
+  aside.right { border-left: 0; }
+  main { order: -1; }
+  .stage { height: 65vh; flex: none; }
+  .tree { max-height: 60vh; }
+  .mobile-only { display: inline-block; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="left">
+    <div>
+      <h1>RCF viewer</h1>
+      <p class="hint">Scans are decoded locally in your browser. Nothing is uploaded.</p>
+    </div>
+    <div class="row">
+      <button class="primary" id="openFolderBtn">Open folder</button>
+      <button id="openFilesBtn">Open files</button>
+      <input type="file" id="folderInput" webkitdirectory directory multiple hidden>
+      <input type="file" id="fileInput" accept=".rcf,.RCF" multiple hidden>
+    </div>
+    <div class="row">
+      <span class="hint">Group by</span>
+      <span class="seg"><button data-group="folder" aria-pressed="true">Folder</button><button data-group="date">Date</button></span>
+    </div>
+    <input type="search" id="filter" placeholder="Filter by name, date or tag" aria-label="Filter files">
+    <p class="hint" id="summary">No scans loaded.</p>
+    <nav class="tree" id="tree" aria-label="Scan files"></nav>
+    <div class="row"><button id="clearList" disabled>Clear list</button></div>
+  </aside>
+
+  <main>
+    <div class="toolbar">
+      <button class="primary mobile-only" id="openMobileBtn">Open files</button>
+      <button id="prevBtn" disabled aria-label="Previous scan">◀ Prev</button>
+      <button id="nextBtn" disabled aria-label="Next scan">Next ▶</button>
+      <span class="spacer"></span>
+      <span class="seg"><button data-tool="pan">Move</button><button data-tool="select">Select region</button></span>
+      <span class="seg"><button data-zoom="fit" aria-pressed="true">Fit</button><button data-zoom="1">1×</button><button data-zoom="2">2×</button><button data-zoom="4">4×</button></span>
+      <button id="clearRoi">Clear region</button>
+    </div>
+    <div class="current" id="current" hidden><span class="name" id="curName"></span><span class="meta" id="curMeta"></span></div>
+    <div class="warn" id="warn" hidden></div>
+    <div class="stage" id="stage">
+      <div class="empty" id="empty"><div><strong>Open a folder of scans</strong>or drop a folder or .RCF files here. On a computer, use the ↑ and ↓ keys to step through scans.</div></div>
+      <div class="empty" id="loading" hidden><div><strong>Decoding…</strong><span id="loadingName"></span></div></div>
+      <div class="canvas-wrap" id="wrap" hidden>
+        <canvas id="img"></canvas>
+        <canvas id="overlay"></canvas>
+      </div>
+    </div>
+  </main>
+
+  <aside class="right">
+    <h2 style="margin-top:0">Display</h2>
+    <label class="field"><span>View</span>
+      <select id="mode">
+        <option value="a">Channel A (likely low energy)</option>
+        <option value="b">Channel B (likely high energy)</option>
+        <option value="attA">Attenuation A, −ln(I/I₀)</option>
+        <option value="attB">Attenuation B, −ln(I/I₀)</option>
+        <option value="ratio">Ratio att A / att B</option>
+      </select>
+    </label>
+    <label class="field"><span>Colour map</span>
+      <select id="cmap">
+        <option value="gray">Grey</option>
+        <option value="grayInv">Grey, inverted</option>
+        <option value="inferno">Inferno</option>
+        <option value="diverge">Blue–orange</option>
+      </select>
+    </label>
+    <label class="field"><span>Window low <output id="loOut"></output></span><input type="range" id="lo" min="0" max="1000" value="0"></label>
+    <label class="field"><span>Window high <output id="hiOut"></output></span><input type="range" id="hi" min="0" max="1000" value="1000"></label>
+    <div class="legend" id="legend"></div>
+    <div class="legend-scale"><span id="legLo"></span><span id="legHi"></span></div>
+    <div class="row" style="margin-top:10px">
+      <button id="autoBtn">Auto window</button>
+      <button id="rotBtn">Rotate</button>
+    </div>
+    <p class="hint" style="margin-top:8px">The window is kept when you change scans, so images stay comparable.</p>
+
+    <h2>Pixel</h2>
+    <dl class="readout" id="pix"><dt>Line, detector</dt><dd>–</dd></dl>
+
+    <h2>Region</h2>
+    <p class="hint" id="roiHint">Choose “Select region”, then drag on the image. The region stays in place when you change scans.</p>
+    <dl class="readout" id="roi"></dl>
+    <label class="field"><span>Label for this measurement</span><input type="text" id="label" placeholder="e.g. group 1" style="width:100%"></label>
+    <div class="row"><button id="addBtn" disabled>Add to table</button></div>
+
+    <h2>Measurements</h2>
+    <div class="table-wrap">
+      <table id="table">
+        <thead><tr><th>Scan / label</th><th>px</th><th>att A</th><th>att B</th><th>ratio</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="copyBtn">Copy as TSV</button>
+      <button id="clearTable">Clear</button>
+    </div>
+    <p class="hint" id="copyMsg" style="margin-top:6px"></p>
+  </aside>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const stage = $("stage");
+
+// ---------- File name parsing: <device>_<YYYYMMDDhhmmssSSS>_<tag>.RCF ----------
+const NAME_RE = /^(.+?)_(\d{17})_([^.]+)\.rcf$/i;
+function parseName(name) {
+  const m = NAME_RE.exec(name);
+  if (!m) return { device: "", tag: "", ts: null, raw: "" };
+  const t = m[2], n = (a, b) => +t.slice(a, b);
+  const ts = new Date(n(0, 4), n(4, 6) - 1, n(6, 8), n(8, 10), n(10, 12), n(12, 14), n(14, 17));
+  return { device: m[1], tag: m[3], ts: isNaN(ts) ? null : ts, raw: t };
+}
+const pad = (v, k = 2) => String(v).padStart(k, "0");
+const fmtDay = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const fmtTime = d => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+// ---------- Decoder (see rcf_decode.py for the format notes) ----------
+const DETECTORS = 944, HEADER = 28, IMAGE_TYPE = 3, ROT_A = 5, ROT_B = 7;
+const rol8 = (x, s) => ((x << s) | (x >> (8 - s))) & 0xff;
+const ROL_A = new Uint8Array(256), ROL_B = new Uint8Array(256);
+for (let i = 0; i < 256; i++) { ROL_A[i] = rol8(i, ROT_A); ROL_B[i] = rol8(i, ROT_B); }
+
+function decodeRCF(buffer) {
+  const u8 = new Uint8Array(buffer), dv = new DataView(buffer);
+  const starts = [];
+  for (let i = 0; i + 8 <= u8.length; i++) {
+    if (u8[i] === 0x11 && u8[i + 1] === 0x11 && u8[i + 2] === 0xff && u8[i + 3] === 0xff) {
+      if (dv.getUint32(i + 4, true) < 256) starts.push(i); // chunk type sanity check
+    }
+  }
+  starts.push(u8.length);
+  const parts = [];
+  for (let k = 0; k < starts.length - 1; k++) {
+    const a = starts[k], b = starts[k + 1];
+    if (dv.getUint32(a + 4, true) === IMAGE_TYPE) parts.push(u8.subarray(a + HEADER, b));
+  }
+  if (!parts.length) throw new Error("No image data found. This may not be a Rapiscan RCF file.");
+  const total = parts.reduce((s, p) => s + p.length, 0);
+  const words = Math.floor(total / 4);
+  if (words % DETECTORS) throw new Error(`Image size (${words} px) does not match ${DETECTORS} detectors. The format differs from the validated file.`);
+  const payload = new Uint8Array(total);
+  let off = 0; for (const p of parts) { payload.set(p, off); off += p.length; }
+  const lines = words / DETECTORS;
+  const A = new Uint8Array(words), B = new Uint8Array(words);
+  for (let i = 0; i < words; i++) { A[i] = ROL_A[payload[4 * i + 1]]; B[i] = ROL_B[payload[4 * i + 3]]; }
+  return { lines, det: DETECTORS, A, B };
+}
+function smoothness(arr, lines, det) {
+  let s = 0, n = 0;
+  for (let l = 0; l < lines; l += 3) for (let d = 1; d < det; d++) { s += Math.abs(arr[l * det + d] - arr[l * det + d - 1]); n++; }
+  return s / n;
+}
+function airLevel(arr) {
+  const h = new Uint32Array(256); for (const v of arr) h[v]++;
+  let best = 1; for (let i = 1; i < 256; i++) if (h[i] > h[best]) best = i;
+  return best;
+}
+function prepare(buffer) {
+  const s = decodeRCF(buffer);
+  const n = s.A.length, airA = airLevel(s.A), airB = airLevel(s.B);
+  const attA = new Float32Array(n), attB = new Float32Array(n), ratio = new Float32Array(n);
+  const LA = new Float32Array(256), LB = new Float32Array(256);
+  for (let v = 0; v < 256; v++) { LA[v] = -Math.log(Math.max(v, 1) / airA); LB[v] = -Math.log(Math.max(v, 1) / airB); }
+  for (let i = 0; i < n; i++) {
+    const a = LA[s.A[i]], b = LB[s.B[i]];
+    attA[i] = a; attB[i] = b; ratio[i] = b > 0.03 ? a / b : NaN;
+  }
+  return { ...s, attA, attB, ratio, airA, airB, smooth: [smoothness(s.A, s.lines, s.det), smoothness(s.B, s.lines, s.det)] };
+}
+
+// ---------- Colour maps ----------
+function ramp(stops) {
+  const lut = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255 * (stops.length - 1), k = Math.min(Math.floor(t), stops.length - 2), f = t - k;
+    for (let c = 0; c < 3; c++) lut[i * 3 + c] = Math.round(stops[k][c] + (stops[k + 1][c] - stops[k][c]) * f);
+  }
+  return lut;
+}
+const CMAPS = {
+  gray: ramp([[0, 0, 0], [255, 255, 255]]),
+  grayInv: ramp([[255, 255, 255], [0, 0, 0]]),
+  inferno: ramp([[0, 0, 4], [66, 10, 104], [147, 38, 103], [221, 81, 58], [252, 165, 10], [252, 255, 164]]),
+  diverge: ramp([[33, 102, 172], [146, 197, 222], [247, 247, 247], [244, 165, 130], [178, 24, 43]]),
+};
+const MODE_RANGE = { a: [0, 255], b: [0, 255], attA: [-0.2, 3], attB: [-0.2, 3], ratio: [0.5, 2] };
+
+// ---------- State ----------
+const st = {
+  entries: [], order: [], curId: null, scan: null, group: "folder", filter: "", openKeys: new Set(),
+  cache: new Map(), mode: "a", cmap: "gray", lo: 0, hi: 255, windowSet: false, rot: 0, zoom: "fit", roi: null, rows: [],
+  tool: matchMedia("(pointer: coarse)").matches ? "pan" : "select",
+};
+const CACHE_MAX = 12;
+const PREFETCH_AHEAD = 3; // scans decoded in advance in the direction of travel (plus one behind)
+const imgC = $("img"), ovC = $("overlay"), ictx = imgC.getContext("2d"), octx = ovC.getContext("2d");
+const scan = () => st.scan;
+const entryById = id => st.entries.find(e => e.id === id);
+const fmt = (v, d = 3) => (v === undefined || Number.isNaN(v)) ? "–" : v.toFixed(d);
+
+// ---------- Adding files ----------
+let nextId = 1;
+function addFiles(items) {
+  const known = new Set(st.entries.map(e => e.key));
+  let added = 0, other = 0;
+  for (const { file, path } of items) {
+    if (!/\.rcf$/i.test(file.name)) { other++; continue; }
+    const key = `${path}/${file.name}/${file.size}`;
+    if (known.has(key)) continue;
+    known.add(key);
+    st.entries.push({ id: nextId++, key, file, path, name: file.name, meta: parseName(file.name), error: null });
+    added++;
+  }
+  if (added && st.entries.every(e => !e.path)) setGroup("date", false);
+  $("summary").textContent = `${st.entries.length} scan${st.entries.length === 1 ? "" : "s"} loaded` +
+    (other ? `. ${other} other file${other === 1 ? "" : "s"} ignored.` : ".");
+  if (!added && items.length) $("summary").textContent += " No new .RCF files found.";
+  renderTree();
+  if (st.curId === null && st.order.length) select(st.order[0]);
+}
+function fromInput(files) {
+  return [...files].map(f => {
+    const rel = f.webkitRelativePath || "";
+    return { file: f, path: rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "" };
+  });
+}
+async function fromDrop(dt) {
+  const roots = [...dt.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  if (!roots.length) return [...dt.files].map(f => ({ file: f, path: "" }));
+  const out = [];
+  async function walk(entry, prefix) {
+    if (entry.isFile) {
+      out.push({ file: await new Promise((res, rej) => entry.file(res, rej)), path: prefix });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader(), p = prefix ? `${prefix}/${entry.name}` : entry.name;
+      let batch;
+      do {
+        batch = await new Promise((res, rej) => reader.readEntries(res, rej));
+        for (const e of batch) await walk(e, p);
+      } while (batch.length);
+    }
+  }
+  for (const r of roots) await walk(r, "");
+  return out;
+}
+
+// ---------- Explorer tree ----------
+function sortEntries(list) {
+  return list.sort((a, b) => {
+    const ta = a.meta.ts ? a.meta.ts.getTime() : Infinity, tb = b.meta.ts ? b.meta.ts.getTime() : Infinity;
+    return ta - tb || a.name.localeCompare(b.name);
+  });
+}
+function matches(e) {
+  if (!st.filter) return true;
+  const hay = `${e.path}/${e.name} ${e.meta.ts ? fmtDay(e.meta.ts) + " " + fmtTime(e.meta.ts) : ""}`.toLowerCase();
+  return st.filter.split(/\s+/).every(w => hay.includes(w));
+}
+function buildTree(list) {
+  const root = { key: "", label: "", children: new Map(), files: [] };
+  const child = (node, key, label) => {
+    if (!node.children.has(key)) node.children.set(key, { key, label, children: new Map(), files: [] });
+    return node.children.get(key);
+  };
+  for (const e of list) {
+    let node = root;
+    if (st.group === "folder") {
+      let acc = "f:";
+      for (const part of e.path ? e.path.split("/") : []) { acc += "/" + part; node = child(node, acc, part); }
+    } else if (e.meta.ts) {
+      const d = e.meta.ts, y = d.getFullYear(), m = d.getMonth();
+      node = child(node, `d:${y}`, String(y));
+      node = child(node, `d:${y}-${m}`, MONTHS[m]);
+      node = child(node, `d:${fmtDay(d)}`, `${fmtDay(d)} (${d.toLocaleDateString(undefined, { weekday: "short" })})`);
+    } else node = child(node, "d:none", "Name without a timestamp");
+    node.files.push(e);
+  }
+  return root;
+}
+function countFiles(node) { let n = node.files.length; for (const c of node.children.values()) n += countFiles(c); return n; }
+function renderTree() {
+  const tree = $("tree"), list = sortEntries(st.entries.filter(matches));
+  st.order = [];
+  tree.innerHTML = "";
+  $("clearList").disabled = !st.entries.length;
+  if (!st.entries.length) return updateNav();
+  if (!list.length) { tree.innerHTML = `<p class="empty-msg">No scan matches this filter.</p>`; return updateNav(); }
+  const root = buildTree(list);
+  const curEntry = entryById(st.curId);
+  tree.appendChild(renderNode(root, 0, curEntry));
+  updateNav();
+}
+function containsEntry(node, e) {
+  if (!e) return false;
+  if (node.files.includes(e)) return true;
+  for (const c of node.children.values()) if (containsEntry(c, e)) return true;
+  return false;
+}
+function renderNode(node, depth, curEntry) {
+  const frag = document.createDocumentFragment();
+  const kids = [...node.children.values()].sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }));
+  for (const c of kids) {
+    const det = document.createElement("details");
+    if (!st.openKeys.has("closed:" + c.key) && (depth < 2 || st.openKeys.has(c.key) || containsEntry(c, curEntry) || st.filter)) det.open = true;
+    det.addEventListener("toggle", () => {
+      if (det.open) { st.openKeys.add(c.key); st.openKeys.delete("closed:" + c.key); }
+      else { st.openKeys.delete(c.key); st.openKeys.add("closed:" + c.key); }
+    });
+    const sum = document.createElement("summary");
+    sum.textContent = c.label;
+    const cnt = document.createElement("span"); cnt.className = "count"; cnt.textContent = countFiles(c);
+    sum.appendChild(cnt);
+    det.appendChild(sum);
+    det.appendChild(renderNode(c, depth + 1, curEntry));
+    frag.appendChild(det);
+  }
+  if (node.files.length) {
+    const ul = document.createElement("ul");
+    for (const e of node.files) {
+      st.order.push(e.id);
+      const li = document.createElement("li"), b = document.createElement("button");
+      b.dataset.id = e.id; b.title = (e.path ? e.path + "/" : "") + e.name;
+      b.setAttribute("aria-current", e.id === st.curId ? "true" : "false");
+      if (e.error) b.classList.add("err");
+      const when = document.createElement("span"); when.className = "when";
+      if (e.meta.ts) when.textContent = st.group === "date" ? fmtTime(e.meta.ts) : `${fmtDay(e.meta.ts)} ${fmtTime(e.meta.ts).slice(0, 8)}`;
+      else { when.textContent = e.name; when.classList.add("other"); }
+      b.appendChild(when);
+      if (e.meta.tag) { const t = document.createElement("span"); t.className = "tag"; t.textContent = e.meta.tag; b.appendChild(t); }
+      b.onclick = () => select(e.id);
+      li.appendChild(b); ul.appendChild(li);
+    }
+    frag.appendChild(ul);
+  }
+  return frag;
+}
+function markCurrent() {
+  document.querySelectorAll("#tree li button").forEach(b => b.setAttribute("aria-current", +b.dataset.id === st.curId ? "true" : "false"));
+  const btn = document.querySelector(`#tree li button[data-id="${st.curId}"]`);
+  if (btn) {
+    for (let p = btn.parentElement; p && p.id !== "tree"; p = p.parentElement) if (p.tagName === "DETAILS") p.open = true;
+    btn.scrollIntoView({ block: "nearest" });
+  }
+}
+function updateNav() {
+  const i = st.order.indexOf(st.curId);
+  $("prevBtn").disabled = i <= 0;
+  $("nextBtn").disabled = i < 0 || i >= st.order.length - 1;
+}
+function step(delta) {
+  navDir = delta > 0 ? 1 : -1;
+  const i = st.order.indexOf(st.curId);
+  if (i < 0) { if (st.order.length) select(st.order[0]); return; }
+  const j = i + delta;
+  if (j >= 0 && j < st.order.length) select(st.order[j]);
+}
+function setGroup(g, rerender = true) {
+  st.group = g;
+  document.querySelectorAll("button[data-group]").forEach(b => b.setAttribute("aria-pressed", b.dataset.group === g ? "true" : "false"));
+  if (rerender) { renderTree(); markCurrent(); }
+}
+
+// ---------- Selecting and decoding ----------
+const pending = new Map(); // id -> Promise of a decode in progress
+let navDir = 1, prefetchGen = 0;
+function loadScan(e) {
+  if (st.cache.has(e.id)) { // cache hit: mark as most recently used
+    const s = st.cache.get(e.id); st.cache.delete(e.id); st.cache.set(e.id, s); return Promise.resolve(s);
+  }
+  if (e.error) return Promise.reject(new Error(e.error));
+  if (pending.has(e.id)) return pending.get(e.id);
+  const p = e.file.arrayBuffer().then(buf => {
+    const s = prepare(buf);
+    st.cache.set(e.id, s);
+    while (st.cache.size > CACHE_MAX) st.cache.delete(st.cache.keys().next().value);
+    return s;
+  }).catch(err => {
+    e.error = err.message || "Could not read this file.";
+    const b = document.querySelector(`#tree li button[data-id="${e.id}"]`); if (b) b.classList.add("err");
+    throw err;
+  }).finally(() => pending.delete(e.id));
+  pending.set(e.id, p);
+  return p;
+}
+function prefetchAround(id) {
+  // Decode the next scans one at a time in the background; a new selection cancels the queue.
+  const gen = ++prefetchGen, i = st.order.indexOf(id);
+  if (i < 0) return;
+  const ids = [];
+  for (let k = 1; k <= PREFETCH_AHEAD; k++) ids.push(st.order[i + navDir * k]);
+  ids.push(st.order[i - navDir]);
+  const queue = ids.filter(x => x !== undefined && !st.cache.has(x));
+  const next = () => {
+    if (gen !== prefetchGen || !queue.length) return;
+    const e = entryById(queue.shift());
+    if (!e || e.error) { setTimeout(next, 0); return; }
+    loadScan(e).catch(() => {}).finally(() => setTimeout(next, 30));
+  };
+  setTimeout(next, 50);
+}
+function showLoading(e) {
+  st.scan = null;
+  $("wrap").hidden = true; $("empty").hidden = true; $("warn").hidden = true;
+  $("loadingName").textContent = e.meta.ts ? `${fmtDay(e.meta.ts)} ${fmtTime(e.meta.ts)}` : e.name;
+  $("loading").hidden = false;
+  $("pix").innerHTML = "<dt>Line, detector</dt><dd>–</dd>";
+  showRoi();
+}
+async function select(id) {
+  const e = entryById(id); if (!e) return;
+  st.curId = id; markCurrent(); updateNav();
+  $("current").hidden = false;
+  $("curName").textContent = e.name;
+  $("curMeta").textContent = e.meta.ts ? `${fmtDay(e.meta.ts)} ${fmtTime(e.meta.ts)}${e.path ? " · " + e.path : ""}` : (e.path || "");
+  if (!st.cache.has(id) && !e.error) showLoading(e); // never leave the previous image on screen
+  let s = null;
+  try { s = await loadScan(e); } catch { s = null; }
+  if (st.curId !== id) return; // user moved on while decoding
+  $("loading").hidden = true;
+  if (s) prefetchAround(id);
+  const warn = $("warn");
+  if (e.error) {
+    st.scan = null; warn.hidden = false; warn.textContent = `${e.name}: ${e.error}`;
+    $("wrap").hidden = true; $("empty").hidden = false; showRoi(); return;
+  }
+  st.scan = s;
+  const bad = Math.max(...s.smooth) > 15;
+  warn.hidden = !bad;
+  if (bad) warn.textContent = `This scan looks noisier than expected after decoding (score ${s.smooth.map(v => v.toFixed(1)).join(" / ")}). The encoding may differ from the validated file; check the image before using the numbers.`;
+  $("wrap").hidden = false; $("empty").hidden = true;
+  if (!st.windowSet) autoWindow(); else render();
+  showRoi();
+}
+
+// ---------- Orientation (rot 0 matches the PNG export) ----------
+function dims(s) { return st.rot % 2 === 0 ? [s.lines, s.det] : [s.det, s.lines]; }
+function toSrc(s, x, y) {
+  const L = s.lines, D = s.det;
+  switch (st.rot) {
+    case 0: return [x, y];
+    case 1: return [y, D - 1 - x];
+    case 2: return [L - 1 - x, D - 1 - y];
+    default: return [L - 1 - y, x];
+  }
+}
+function toDisp(s, l, d) {
+  const L = s.lines, D = s.det;
+  switch (st.rot) {
+    case 0: return [l, d];
+    case 1: return [D - 1 - d, l];
+    case 2: return [L - 1 - l, D - 1 - d];
+    default: return [d, L - 1 - l];
+  }
+}
+function field(s) { return { a: s.A, b: s.B, attA: s.attA, attB: s.attB, ratio: s.ratio }[st.mode]; }
+
+// ---------- Rendering ----------
+function render() {
+  const s = scan(); if (!s) return;
+  const [W, H] = dims(s);
+  imgC.width = ovC.width = W; imgC.height = ovC.height = H;
+  const img = ictx.createImageData(W, H), px = img.data, f = field(s), lut = CMAPS[st.cmap];
+  const lo = st.lo, span = Math.max(st.hi - st.lo, 1e-9);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const [l, d] = toSrc(s, x, y), v = f[l * s.det + d], o = (y * W + x) * 4;
+    if (Number.isNaN(v)) { px[o] = px[o + 1] = px[o + 2] = 128; px[o + 3] = 255; continue; }
+    const k = Math.max(0, Math.min(255, Math.round((v - lo) / span * 255))) * 3;
+    px[o] = lut[k]; px[o + 1] = lut[k + 1]; px[o + 2] = lut[k + 2]; px[o + 3] = 255;
+  }
+  ictx.putImageData(img, 0, 0);
+  applyZoom(); drawRoi(); updateLegend();
+}
+function applyZoom() {
+  const s = scan(); if (!s) return;
+  const [W, H] = dims(s); let z;
+  if (st.zoom === "fit") z = Math.max(0.1, Math.min((stage.clientWidth - 32) / W, (stage.clientHeight - 32) / H));
+  else z = +st.zoom;
+  for (const c of [imgC, ovC]) { c.style.width = W * z + "px"; c.style.height = H * z + "px"; }
+}
+function updateLegend() {
+  const lut = CMAPS[st.cmap], stops = [];
+  for (let i = 0; i <= 8; i++) { const k = Math.round(i / 8 * 255) * 3; stops.push(`rgb(${lut[k]},${lut[k + 1]},${lut[k + 2]})`); }
+  $("legend").style.background = `linear-gradient(to right, ${stops.join(",")})`;
+  const d = st.mode === "a" || st.mode === "b" ? 0 : 2;
+  $("legLo").textContent = st.lo.toFixed(d); $("legHi").textContent = st.hi.toFixed(d);
+  $("loOut").textContent = st.lo.toFixed(d); $("hiOut").textContent = st.hi.toFixed(d);
+}
+
+// ---------- Window controls ----------
+function sliderToVal(p) { const [a, b] = MODE_RANGE[st.mode]; return a + (b - a) * p / 1000; }
+function valToSlider(v) { const [a, b] = MODE_RANGE[st.mode]; return Math.round((v - a) / (b - a) * 1000); }
+function setWindow(lo, hi) { st.lo = lo; st.hi = hi; $("lo").value = valToSlider(lo); $("hi").value = valToSlider(hi); }
+function autoWindow() {
+  const s = scan(); if (!s) return;
+  const f = field(s), sample = [];
+  for (let i = 0; i < f.length; i += 5) if (!Number.isNaN(f[i])) sample.push(f[i]);
+  sample.sort((a, b) => a - b);
+  const q = p => sample[Math.min(sample.length - 1, Math.floor(p * sample.length))];
+  let lo = q(0.005), hi = q(0.995);
+  if (st.mode === "ratio") { lo = q(0.02); hi = q(0.98); }
+  if (hi - lo < 1e-6) hi = lo + 1;
+  setWindow(lo, hi); st.windowSet = true; render();
+}
+
+// ---------- Region of interest (stored in source coordinates) ----------
+let dragStart = null, panStart = null;
+function evtDisp(e) {
+  const r = ovC.getBoundingClientRect();
+  return [Math.floor((e.clientX - r.left) / r.width * ovC.width), Math.floor((e.clientY - r.top) / r.height * ovC.height)];
+}
+function clampDisp(s, x, y) { const [W, H] = dims(s); return [Math.max(0, Math.min(W - 1, x)), Math.max(0, Math.min(H - 1, y))]; }
+function roiFromDisp(s, x0, y0, x1, y1) {
+  const p = toSrc(s, x0, y0), q = toSrc(s, x1, y1);
+  return { l0: Math.min(p[0], q[0]), l1: Math.max(p[0], q[0]), d0: Math.min(p[1], q[1]), d1: Math.max(p[1], q[1]) };
+}
+function drawRoi() {
+  const s = scan(); octx.clearRect(0, 0, ovC.width, ovC.height);
+  if (!s || !st.roi) return;
+  const r = st.roi, l1 = Math.min(r.l1, s.lines - 1), d1 = Math.min(r.d1, s.det - 1);
+  const p = toDisp(s, r.l0, r.d0), q = toDisp(s, l1, d1);
+  const x = Math.min(p[0], q[0]), y = Math.min(p[1], q[1]), w = Math.abs(q[0] - p[0]) + 1, h = Math.abs(q[1] - p[1]) + 1;
+  octx.lineWidth = Math.max(1, ovC.width / parseFloat(ovC.style.width || ovC.width) * 2);
+  octx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--roi").trim() || "#ffb000";
+  octx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+}
+function roiStats(s) {
+  const r = st.roi; if (!r || !s) return null;
+  const l1 = Math.min(r.l1, s.lines - 1), d1 = Math.min(r.d1, s.det - 1);
+  const acc = { a: [0, 0], b: [0, 0], attA: [0, 0], attB: [0, 0] }; let n = 0;
+  for (let l = r.l0; l <= l1; l++) for (let d = r.d0; d <= d1; d++) {
+    const i = l * s.det + d; n++;
+    for (const [k, arr] of [["a", s.A], ["b", s.B], ["attA", s.attA], ["attB", s.attB]]) { const v = arr[i]; acc[k][0] += v; acc[k][1] += v * v; }
+  }
+  if (!n) return null;
+  const m = k => acc[k][0] / n, sd = k => Math.sqrt(Math.max(0, acc[k][1] / n - m(k) ** 2));
+  return { n, a: m("a"), aSd: sd("a"), b: m("b"), bSd: sd("b"), attA: m("attA"), attASd: sd("attA"), attB: m("attB"), attBSd: sd("attB"),
+    ratio: m("attB") > 0.03 ? m("attA") / m("attB") : NaN, rect: `${r.l0}-${l1} × ${r.d0}-${d1}` };
+}
+function showRoi() {
+  const s = scan(), out = $("roi"), r = roiStats(s);
+  $("addBtn").disabled = !r;
+  if (!r) { out.innerHTML = ""; $("roiHint").hidden = false; return; }
+  $("roiHint").hidden = true;
+  out.innerHTML = `
+    <dt>Lines × detectors</dt><dd>${r.rect}</dd><dt>Pixels</dt><dd>${r.n}</dd>
+    <dt>Channel A</dt><dd>${fmt(r.a, 1)} ± ${fmt(r.aSd, 1)}</dd><dt>Channel B</dt><dd>${fmt(r.b, 1)} ± ${fmt(r.bSd, 1)}</dd>
+    <dt>Att A</dt><dd>${fmt(r.attA)} ± ${fmt(r.attASd)}</dd><dt>Att B</dt><dd>${fmt(r.attB)} ± ${fmt(r.attBSd)}</dd>
+    <dt>Ratio A/B</dt><dd>${fmt(r.ratio)}</dd>`;
+}
+function showPixel(e) {
+  const s = scan(); if (!s) return null;
+  const [x, y] = clampDisp(s, ...evtDisp(e)), [l, d] = toSrc(s, x, y), i = l * s.det + d;
+  $("pix").innerHTML = `<dt>Line, detector</dt><dd>${l}, ${d}</dd>
+    <dt>Channel A</dt><dd>${s.A[i]}</dd><dt>Channel B</dt><dd>${s.B[i]}</dd>
+    <dt>Att A</dt><dd>${fmt(s.attA[i])}</dd><dt>Att B</dt><dd>${fmt(s.attB[i])}</dd><dt>Ratio A/B</dt><dd>${fmt(s.ratio[i])}</dd>`;
+  return [x, y];
+}
+ovC.addEventListener("pointerdown", e => {
+  const s = scan(); if (!s) return;
+  if (st.tool === "pan") {
+    // Touch scrolling is native (touch-action: pan-x pan-y); mouse drags scroll the stage manually.
+    if (e.pointerType === "mouse") {
+      ovC.setPointerCapture(e.pointerId);
+      panStart = { x: e.clientX, y: e.clientY, sl: stage.scrollLeft, st: stage.scrollTop };
+      $("wrap").classList.add("panning");
+    }
+    showPixel(e);
+    return;
+  }
+  ovC.setPointerCapture(e.pointerId); dragStart = clampDisp(s, ...evtDisp(e));
+});
+ovC.addEventListener("pointermove", e => {
+  const s = scan(); if (!s) return;
+  if (panStart) {
+    stage.scrollLeft = panStart.sl - (e.clientX - panStart.x);
+    stage.scrollTop = panStart.st - (e.clientY - panStart.y);
+    return;
+  }
+  if (e.pointerType !== "mouse" && !dragStart) return; // touch: pixel readout on tap only
+  const p = showPixel(e);
+  if (dragStart && p) { st.roi = roiFromDisp(s, dragStart[0], dragStart[1], p[0], p[1]); drawRoi(); showRoi(); }
+});
+const endDrag = () => { dragStart = null; panStart = null; $("wrap").classList.remove("panning"); };
+ovC.addEventListener("pointerup", endDrag);
+ovC.addEventListener("pointercancel", endDrag);
+$("clearRoi").onclick = () => { st.roi = null; drawRoi(); showRoi(); };
+
+// ---------- Measurements table ----------
+function escapeHtml(t) { return t.replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
+function renderTable() {
+  $("table").tBodies[0].innerHTML = st.rows.map(r => {
+    const name = r.ts ? `${r.ts.slice(5, 16)}` : r.file;
+    return `<tr><td title="${escapeHtml(r.file)}">${escapeHtml(r.label ? `${r.label} · ${name}` : name)}</td><td>${r.n}</td><td>${fmt(r.attA)}</td><td>${fmt(r.attB)}</td><td>${fmt(r.ratio)}</td></tr>`;
+  }).join("");
+}
+$("addBtn").onclick = () => {
+  const s = scan(), e = entryById(st.curId), r = roiStats(s); if (!r || !e) return;
+  st.rows.push({ file: e.name, folder: e.path, ts: e.meta.ts ? `${fmtDay(e.meta.ts)} ${fmtTime(e.meta.ts)}` : "", tag: e.meta.tag, label: $("label").value.trim(), ...r });
+  renderTable();
+};
+$("clearTable").onclick = () => { st.rows = []; renderTable(); $("copyMsg").textContent = ""; };
+$("copyBtn").onclick = async () => {
+  const head = ["file", "folder", "timestamp", "tag", "label", "region", "pixels", "chanA_mean", "chanA_sd", "chanB_mean", "chanB_sd", "attA_mean", "attA_sd", "attB_mean", "attB_sd", "ratio"];
+  const lines = [head.join("\t"), ...st.rows.map(r => [r.file, r.folder, r.ts, r.tag, r.label, r.rect, r.n, r.a, r.aSd, r.b, r.bSd, r.attA, r.attASd, r.attB, r.attBSd, r.ratio]
+    .map(v => typeof v === "number" ? (Number.isNaN(v) ? "" : +v.toFixed(5)) : v).join("\t"))];
+  try { await navigator.clipboard.writeText(lines.join("\n")); $("copyMsg").textContent = `Copied ${st.rows.length} rows. Paste into a spreadsheet.`; }
+  catch { $("copyMsg").textContent = "Copy failed: your browser blocked clipboard access."; }
+};
+
+// ---------- Controls ----------
+$("openFolderBtn").onclick = () => $("folderInput").click();
+$("openFilesBtn").onclick = () => $("fileInput").click();
+$("openMobileBtn").onclick = () => $("fileInput").click();
+$("folderInput").onchange = e => { addFiles(fromInput(e.target.files)); e.target.value = ""; };
+$("fileInput").onchange = e => { addFiles(fromInput(e.target.files)); e.target.value = ""; };
+stage.addEventListener("dragover", e => { e.preventDefault(); stage.classList.add("drag"); });
+stage.addEventListener("dragleave", () => stage.classList.remove("drag"));
+stage.addEventListener("drop", async e => { e.preventDefault(); stage.classList.remove("drag"); addFiles(await fromDrop(e.dataTransfer)); });
+$("clearList").onclick = () => {
+  prefetchGen++; $("loading").hidden = true;
+  st.entries = []; st.cache.clear(); st.curId = null; st.scan = null; st.openKeys.clear();
+  $("summary").textContent = "No scans loaded."; $("current").hidden = true; $("warn").hidden = true;
+  $("wrap").hidden = true; $("empty").hidden = false; renderTree(); showRoi();
+};
+document.querySelectorAll("button[data-group]").forEach(b => b.onclick = () => setGroup(b.dataset.group));
+$("filter").oninput = e => { st.filter = e.target.value.trim().toLowerCase(); renderTree(); markCurrent(); };
+$("prevBtn").onclick = () => step(-1);
+$("nextBtn").onclick = () => step(1);
+document.addEventListener("keydown", e => {
+  if (e.target.matches("input, select, textarea")) return;
+  if (e.key === "ArrowDown" || e.key === "j") { e.preventDefault(); step(1); }
+  if (e.key === "ArrowUp" || e.key === "k") { e.preventDefault(); step(-1); }
+});
+$("mode").onchange = e => { st.mode = e.target.value; if (st.mode === "ratio") { st.cmap = "diverge"; $("cmap").value = "diverge"; } autoWindow(); };
+$("cmap").onchange = e => { st.cmap = e.target.value; render(); };
+$("lo").oninput = e => { st.lo = sliderToVal(+e.target.value); if (st.lo > st.hi) setWindow(st.lo, st.lo); render(); };
+$("hi").oninput = e => { st.hi = sliderToVal(+e.target.value); if (st.hi < st.lo) setWindow(st.hi, st.hi); render(); };
+$("autoBtn").onclick = autoWindow;
+$("rotBtn").onclick = () => { st.rot = (st.rot + 1) % 4; render(); };
+document.querySelectorAll("button[data-zoom]").forEach(b => b.onclick = () => {
+  st.zoom = b.dataset.zoom;
+  document.querySelectorAll("button[data-zoom]").forEach(x => x.setAttribute("aria-pressed", x === b ? "true" : "false"));
+  applyZoom(); drawRoi();
+});
+function setTool(t) {
+  st.tool = t; $("wrap").dataset.tool = t;
+  document.querySelectorAll("button[data-tool]").forEach(b => b.setAttribute("aria-pressed", b.dataset.tool === t ? "true" : "false"));
+}
+document.querySelectorAll("button[data-tool]").forEach(b => b.onclick = () => setTool(b.dataset.tool));
+window.addEventListener("resize", () => { if (st.zoom === "fit") applyZoom(); });
+setTool(st.tool);
+setWindow(0, 255); updateLegend(); renderTree();
+</script>
+</body>
+</html>
