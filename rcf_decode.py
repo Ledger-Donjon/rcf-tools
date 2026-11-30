@@ -20,8 +20,8 @@ File layout (as observed):
         channel B high byte: rotate left by 7 to decode
     The LOW byte looks like noise at this signal level; its encoding could not
     be confirmed, so only the 8-bit high byte is used by default.
-  - Image geometry: 944 detector pixels per line; scan length = number of lines.
-    One record of the observed file contained 4 lines.
+  - Image geometry: N detector pixels per line; scan length = number of lines.
+    N is not stored in clear: it is detected from the data (seen so far: 944 and 686).
 
 Values are transmitted intensities (air ~227/255, denser material -> lower).
 Whether the scale is linear or log-compressed is NOT known: calibrate with a
@@ -44,8 +44,7 @@ from PIL import Image
 MARKER = b"\x11\x11\xff\xff"
 HEADER_SIZE = 28
 IMAGE_CHUNK_TYPE = 3
-DETECTORS = 944          # pixels across the tunnel
-LINES_PER_RECORD = 4     # observed: 15104-byte records = 4 lines x 944 px x 4 bytes
+MIN_DET, MAX_DET = 200, 1500  # search range for the detector count per line
 ROT_A = 5                # decoding rotation for channel A high byte
 ROT_B = 7                # decoding rotation for channel B high byte
 
@@ -68,19 +67,33 @@ def read_image_payload(path: Path) -> bytes:
     return b"".join(payload)
 
 
+def detect_width(a: np.ndarray) -> int:
+    """Detector count per line: pixel i and i+N are neighbours, so pick the N where
+    they differ least, preferring an N that divides the pixel count exactly."""
+    a = a.astype(np.int16)
+    n = len(a)
+    scores = {}
+    for w in range(MIN_DET, min(MAX_DET, n - 1) + 1):
+        k = min(60000, n - w)
+        scores[w] = float(np.abs(a[w:w + k:2] - a[:k:2]).mean())
+    best = min(scores, key=scores.get)
+    divisors = [w for w in scores if n % w == 0]
+    if divisors:
+        best_div = min(divisors, key=scores.get)
+        if scores[best_div] <= scores[best] * 1.15:
+            return best_div
+    return best
+
+
 def decode(path: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Return (chan_a, chan_b) as uint8 arrays of shape (lines, DETECTORS)."""
+    """Return (chan_a, chan_b) as uint8 arrays of shape (lines, detectors)."""
     raw = read_image_payload(path)
-    n_words = len(raw) // 4
-    if n_words % DETECTORS:
-        raise ValueError(
-            f"{path.name}: {n_words} pixels is not a multiple of {DETECTORS} detectors; "
-            "geometry differs from the validated file"
-        )
-    words = np.frombuffer(raw[: n_words * 4], dtype="<u4").reshape(-1, DETECTORS)
+    words = np.frombuffer(raw[: len(raw) // 4 * 4], dtype="<u4")
     chan_a = rol8((words >> 8) & 0xFF, ROT_A)
     chan_b = rol8((words >> 24) & 0xFF, ROT_B)
-    return chan_a, chan_b
+    det = detect_width(chan_a)
+    lines = len(words) // det
+    return chan_a[: lines * det].reshape(lines, det), chan_b[: lines * det].reshape(lines, det)
 
 
 def check_decode(img: np.ndarray) -> float:

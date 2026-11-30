@@ -236,7 +236,26 @@ const fmtTime = d => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSec
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
 // ---------- Decoder (see rcf_decode.py for the format notes) ----------
-const DETECTORS = 944, HEADER = 28, IMAGE_TYPE = 3, ROT_A = 5, ROT_B = 7;
+// Detector count per scan line is not stored in clear in the file: it is detected from the data.
+// Seen so far: 944 (Rapiscan 618XR "SCREENER" archive) and 686 (other exports). Displayed height is
+// normalised to REF_DETECTORS so scans with different detector counts keep the same proportions.
+const REF_DETECTORS = 944, HEADER = 28, IMAGE_TYPE = 3, ROT_A = 5, ROT_B = 7;
+const MIN_DET = 200, MAX_DET = 1500;
+function detectWidth(A) {
+  // A line of N detectors means pixel i and pixel i+N are neighbours: pick the N where they differ least.
+  const n = A.length, k0 = Math.min(60000, n);
+  let best = null, bestDiv = null;
+  for (let W = MIN_DET; W <= MAX_DET && W < n; W++) {
+    const k = Math.min(k0, n - W); let s = 0;
+    for (let i = 0; i < k; i += 2) s += Math.abs(A[i + W] - A[i]);
+    const score = s / Math.ceil(k / 2);
+    if (!best || score < best.score) best = { W, score };
+    if (n % W === 0 && (!bestDiv || score < bestDiv.score)) bestDiv = { W, score };
+  }
+  // Prefer a width that divides the pixel count exactly, unless it is clearly worse.
+  if (bestDiv && bestDiv.score <= best.score * 1.15) return bestDiv.W;
+  return best ? best.W : REF_DETECTORS;
+}
 const rol8 = (x, s) => ((x << s) | (x >> (8 - s))) & 0xff;
 const ROL_A = new Uint8Array(256), ROL_B = new Uint8Array(256);
 for (let i = 0; i < 256; i++) { ROL_A[i] = rol8(i, ROT_A); ROL_B[i] = rol8(i, ROT_B); }
@@ -258,13 +277,14 @@ function decodeRCF(buffer) {
   if (!parts.length) throw new Error("No image data found. This may not be a Rapiscan RCF file.");
   const total = parts.reduce((s, p) => s + p.length, 0);
   const words = Math.floor(total / 4);
-  if (words % DETECTORS) throw new Error(`Image size (${words} px) does not match ${DETECTORS} detectors. The format differs from the validated file.`);
+  if (words < MIN_DET * 2) throw new Error("The image data in this file is too small to display.");
   const payload = new Uint8Array(total);
   let off = 0; for (const p of parts) { payload.set(p, off); off += p.length; }
-  const lines = words / DETECTORS;
-  const A = new Uint8Array(words), B = new Uint8Array(words);
-  for (let i = 0; i < words; i++) { A[i] = ROL_A[payload[4 * i + 1]]; B[i] = ROL_B[payload[4 * i + 3]]; }
-  return { lines, det: DETECTORS, A, B };
+  const Afull = new Uint8Array(words), Bfull = new Uint8Array(words);
+  for (let i = 0; i < words; i++) { Afull[i] = ROL_A[payload[4 * i + 1]]; Bfull[i] = ROL_B[payload[4 * i + 3]]; }
+  const det = detectWidth(Afull), lines = Math.floor(words / det);
+  const A = Afull.subarray(0, lines * det), B = Bfull.subarray(0, lines * det);
+  return { lines, det, A, B };
 }
 function smoothness(arr, lines, det) {
   let s = 0, n = 0;
@@ -593,7 +613,9 @@ function render() {
 }
 function applyZoom() {
   const s = scan(); if (!s) return;
-  const [W, H] = dims(s); let z;
+  const [W0, H0] = dims(s), k = REF_DETECTORS / s.det; // stretch the detector axis to a common scale
+  const W = st.rot % 2 ? W0 * k : W0, H = st.rot % 2 ? H0 : H0 * k;
+  let z;
   if (st.zoom === "fit") z = Math.max(0.1, Math.min((stage.clientWidth - 32) / W, (stage.clientHeight - 32) / H));
   else z = +st.zoom;
   for (const c of [imgC, ovC]) { c.style.width = W * z + "px"; c.style.height = H * z + "px"; }

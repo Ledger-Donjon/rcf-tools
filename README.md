@@ -35,7 +35,7 @@ Validated on a single file from one machine. Re-check on new machines or softwar
 
 - Sequence of chunks, each starting with `11 11 FF FF`, followed by a 28-byte header of 7 little-endian `uint32`: `[marker, type, ?, ?, ?, first_record_index, records_in_chunk]`.
 - Type 3 chunks hold the image. Payloads concatenated in file order form the scan.
-- 944 detector pixels per line; one pixel = one `uint32` = two `uint16` channels:
+- N detector pixels per line (not stored in clear, detected from the data: 944 and 686 seen so far); one pixel = one `uint32` = two `uint16` channels:
   - channel A = bits 0–15 (lower noise, higher contrast, likely low energy),
   - channel B = bits 16–31 (likely high energy).
 - The high byte of each channel is bit-rotated: rotate left by 5 (A) and by 7 (B) to decode. The low byte looks like noise and its encoding is unconfirmed, so only 8 bits per channel are used.
