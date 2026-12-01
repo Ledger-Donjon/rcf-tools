@@ -18,6 +18,7 @@ Open `rcf-viewer.html` in a recent browser (Chrome, Edge, Firefox, Safari). No s
   `<device>_<YYYYMMDDhhmmssSSS>_<tag>.RCF` (e.g. `6201219_20261028162201833_SCREENER.RCF` = 2026-10-28 16:22:01.833).
   Files renamed by hand keep their name in the list and are dated from the scan header.
 - ↑ / ↓ step through scans; the next scans are decoded in advance.
+- Zoom with **Fit / 1× / 2× / 4×**, or freely: pinch with two fingers (touch screen or trackpad) or Ctrl + mouse wheel; the point under the fingers or cursor stays in place. Two fingers also pan while pinching.
 - Views: channel A, channel B (16-bit), attenuation −ln(I/I₀) of each with I₀ = 58224 (air), and the attenuation ratio A/B.
 - **Auto window** sets the contrast window to the 0.5th–99.5th percentiles of the current view
   (2nd–98th for the ratio); the window is then kept when changing scans until pressed again.

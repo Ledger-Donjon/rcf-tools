@@ -91,7 +91,7 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .canvas-wrap { position: relative; display: inline-block; margin: 16px; }
 canvas { display: block; image-rendering: pixelated; }
 #overlay { position: absolute; inset: 0; cursor: crosshair; touch-action: none; }
-.canvas-wrap[data-tool="pan"] #overlay { cursor: grab; touch-action: pan-x pan-y; }
+.canvas-wrap[data-tool="pan"] #overlay { cursor: grab; }
 .canvas-wrap[data-tool="pan"].panning #overlay { cursor: grabbing; }
 .empty { position: absolute; inset: 0; display: grid; place-items: center; color: #c9d1d9; text-align: center; padding: 24px; }
 .empty strong { display: block; font-size: 18px; font-weight: 500; color: #fff; margin-bottom: 6px; }
@@ -787,14 +787,30 @@ function render() {
   ictx.putImageData(img, 0, 0);
   applyZoom(); drawRoi(); updateLegend();
 }
+function displaySize(s) {
+  const [W0, H0] = dims(s), k = REF_DETECTORS / s.det; // stretch the detector axis to a common scale
+  return st.rot % 2 ? [W0 * k, H0] : [W0, H0 * k];
+}
+function fitZoom(s) { const [W, H] = displaySize(s); return Math.max(0.1, Math.min((stage.clientWidth - 32) / W, (stage.clientHeight - 32) / H)); }
+function currentZoom(s) { return st.zoom === "fit" ? fitZoom(s) : +st.zoom; }
 function applyZoom() {
   const s = scan(); if (!s) return;
-  const [W0, H0] = dims(s), k = REF_DETECTORS / s.det; // stretch the detector axis to a common scale
-  const W = st.rot % 2 ? W0 * k : W0, H = st.rot % 2 ? H0 : H0 * k;
-  let z;
-  if (st.zoom === "fit") z = Math.max(0.1, Math.min((stage.clientWidth - 32) / W, (stage.clientHeight - 32) / H));
-  else z = +st.zoom;
+  const [W, H] = displaySize(s), z = currentZoom(s);
   for (const c of [imgC, ovC]) { c.style.width = W * z + "px"; c.style.height = H * z + "px"; }
+}
+// Zoom to z so that the image point under (cx, cy) before the change ends up under (tx, ty):
+// pinch keeps the point between the fingers under them; wheel/trackpad keeps the cursor point fixed.
+const ZOOM_MIN = 0.05, ZOOM_MAX = 32;
+function zoomTo(z, cx, cy, tx = cx, ty = cy, from = null) {
+  const s = scan(); if (!s) return;
+  const r = ovC.getBoundingClientRect(), z0 = currentZoom(s);
+  const px = from ? from[0] : (cx - r.left) / z0, py = from ? from[1] : (cy - r.top) / z0; // CSS px at zoom 1
+  st.zoom = String(Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, z)));
+  document.querySelectorAll("button[data-zoom]").forEach(b => b.setAttribute("aria-pressed", b.dataset.zoom === st.zoom ? "true" : "false"));
+  applyZoom(); drawRoi();
+  const r2 = ovC.getBoundingClientRect(), z2 = +st.zoom;
+  stage.scrollLeft += r2.left + px * z2 - tx;
+  stage.scrollTop += r2.top + py * z2 - ty;
 }
 function updateLegend() {
   const lut = CMAPS[st.cmap], stops = [];
@@ -875,22 +891,47 @@ function showPixel(e) {
     <dt>Att A</dt><dd>${fmt(s.attA[i])}</dd><dt>Att B</dt><dd>${fmt(s.attB[i])}</dd><dt>Ratio A/B</dt><dd>${fmt(s.ratio[i])}</dd>`;
   return [x, y];
 }
+// Pointers: mouse and one finger pan (Move tool) or draw a region (Select tool); two fingers pinch-zoom
+// and pan, whatever the tool. The overlay has touch-action: none, so all touch gestures arrive here.
+const touches = new Map();
+const capture = id => { try { ovC.setPointerCapture(id); } catch { /* pointer already gone */ } };
+let pinch = null, roiBeforeDrag = null, waitAllUp = false;
+const mid = () => { const [a, b] = [...touches.values()]; return [(a.x + b.x) / 2, (a.y + b.y) / 2, Math.hypot(a.x - b.x, a.y - b.y)]; };
+function startPinch() {
+  const s = scan(); if (!s) return;
+  if (dragStart) { st.roi = roiBeforeDrag; drawRoi(); showRoi(); } // a second finger cancels the region drag
+  dragStart = null; panStart = null; $("wrap").classList.remove("panning");
+  const [x, y, d] = mid(), r = ovC.getBoundingClientRect(), z = currentZoom(s);
+  pinch = { d: Math.max(d, 1), z, at: [(x - r.left) / z, (y - r.top) / z] };
+}
 ovC.addEventListener("pointerdown", e => {
   const s = scan(); if (!s) return;
+  if (e.pointerType === "touch") {
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    capture(e.pointerId);
+    if (touches.size === 2) { startPinch(); return; }
+    if (touches.size > 2 || waitAllUp) return;
+  }
   if (st.tool === "pan") {
-    // Touch scrolling is native (touch-action: pan-x pan-y); mouse drags scroll the stage manually.
-    if (e.pointerType === "mouse") {
-      ovC.setPointerCapture(e.pointerId);
-      panStart = { x: e.clientX, y: e.clientY, sl: stage.scrollLeft, st: stage.scrollTop };
-      $("wrap").classList.add("panning");
-    }
+    capture(e.pointerId);
+    panStart = { x: e.clientX, y: e.clientY, sl: stage.scrollLeft, st: stage.scrollTop };
+    $("wrap").classList.add("panning");
     showPixel(e);
     return;
   }
-  ovC.setPointerCapture(e.pointerId); dragStart = clampDisp(s, ...evtDisp(e));
+  capture(e.pointerId); roiBeforeDrag = st.roi; dragStart = clampDisp(s, ...evtDisp(e));
 });
 ovC.addEventListener("pointermove", e => {
   const s = scan(); if (!s) return;
+  if (e.pointerType === "touch" && touches.has(e.pointerId)) {
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch && touches.size >= 2) {
+      const [x, y, d] = mid();
+      zoomTo(pinch.z * Math.max(d, 1) / pinch.d, x, y, x, y, pinch.at);
+      return;
+    }
+    if (waitAllUp) return;
+  }
   if (panStart) {
     stage.scrollLeft = panStart.sl - (e.clientX - panStart.x);
     stage.scrollTop = panStart.st - (e.clientY - panStart.y);
@@ -900,9 +941,28 @@ ovC.addEventListener("pointermove", e => {
   const p = showPixel(e);
   if (dragStart && p) { st.roi = roiFromDisp(s, dragStart[0], dragStart[1], p[0], p[1]); drawRoi(); showRoi(); }
 });
-const endDrag = () => { dragStart = null; panStart = null; $("wrap").classList.remove("panning"); };
+const endDrag = e => {
+  if (e && e.pointerType === "touch") {
+    touches.delete(e.pointerId);
+    if (pinch) { pinch = null; waitAllUp = touches.size > 0; } // ignore the finger left after a pinch
+    if (!touches.size) waitAllUp = false;
+  }
+  dragStart = null; panStart = null; $("wrap").classList.remove("panning");
+};
 ovC.addEventListener("pointerup", endDrag);
 ovC.addEventListener("pointercancel", endDrag);
+// Trackpad pinch arrives as ctrl+wheel (Chrome, Edge, Firefox; also Ctrl+mouse wheel) or as gesture events (Safari).
+stage.addEventListener("wheel", e => {
+  if (!e.ctrlKey || !scan()) return; // plain wheel keeps scrolling
+  e.preventDefault();
+  const px = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY; // lines -> px
+  const step = Math.max(-25, Math.min(25, px)); // trackpad pinch: small deltas; mouse notch (~100) capped at ×1.28
+  zoomTo(currentZoom(scan()) * Math.exp(-step * 0.01), e.clientX, e.clientY);
+}, { passive: false });
+let gestureZoom = null;
+stage.addEventListener("gesturestart", e => { if (!scan()) return; e.preventDefault(); gestureZoom = currentZoom(scan()); });
+stage.addEventListener("gesturechange", e => { if (gestureZoom === null) return; e.preventDefault(); zoomTo(gestureZoom * e.scale, e.clientX, e.clientY); });
+stage.addEventListener("gestureend", e => { if (gestureZoom === null) return; e.preventDefault(); gestureZoom = null; });
 $("clearRoi").onclick = () => { st.roi = null; drawRoi(); showRoi(); };
 
 // ---------- Measurements table ----------
