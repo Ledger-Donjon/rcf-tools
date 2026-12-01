@@ -70,7 +70,7 @@ button[aria-pressed="true"] { background: var(--ink); color: var(--panel); borde
 }
 .tree li button:hover { background: var(--sel); }
 .tree li button[aria-current="true"] { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
-.tree .when { white-space: nowrap; }
+.tree .when { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .tree .tag { color: var(--muted); font-size: 11.5px; margin-left: auto; white-space: nowrap; }
 .tree .other { color: var(--muted); }
 .tree .err .when { color: var(--warn-ink); }
@@ -99,6 +99,8 @@ canvas { display: block; image-rendering: pixelated; }
 dl.readout { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; font-size: 13px; }
 dl.readout dt { color: var(--muted); }
 dl.readout dd { margin: 0; text-align: right; }
+#scanInfo { grid-template-columns: auto minmax(0, 1fr); }
+#scanInfo dd { overflow-wrap: anywhere; }
 table { width: 100%; border-collapse: collapse; font-size: 12px; }
 th, td { text-align: right; padding: 4px 4px; border-bottom: 1px solid var(--line); }
 th:first-child, td:first-child { text-align: left; }
@@ -192,6 +194,8 @@ th { color: var(--muted); font-weight: 500; }
     </div>
     <p class="hint" style="margin-top:8px">The window is kept when you change scans, so images stay comparable.</p>
 
+    <h2>Scan</h2>
+    <dl class="readout" id="scanInfo"><dt>–</dt><dd></dd></dl>
     <h2>Pixel</h2>
     <dl class="readout" id="pix"><dt>Line, detector</dt><dd>–</dd></dl>
 
@@ -235,78 +239,185 @@ const fmtDay = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate
 const fmtTime = d => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
-// ---------- Decoder (see rcf_decode.py for the format notes) ----------
-// Detector count per scan line is not stored in clear in the file: it is detected from the data.
-// Seen so far: 944 (Rapiscan 618XR "SCREENER" archive) and 686 (other exports). Displayed height is
-// normalised to REF_DETECTORS so scans with different detector counts keep the same proportions.
-const REF_DETECTORS = 944, HEADER = 28, IMAGE_TYPE = 3, ROT_A = 5, ROT_B = 7;
-const MIN_DET = 200, MAX_DET = 1500;
+// ---------- Decoder (format notes: FORMAT.md; same logic as rcf_decode.py) ----------
+// File = 8-byte prefix + chunks. Chunk = magic 11 11 FF FF, u32 type, u32 version (YYYYMMDD), all in clear,
+// then a body whose bytes are rotated left by KEY[absolute file offset % 4] (that is how they are unscrambled).
+// Type 2 = scan header (lines, detectors, 16 bits/sample, model, serial, time, geometry map),
+// type 3 = image, 128 lines per chunk, pixel = u16 channel A + u16 channel B, detectors stored bottom → top.
+const REF_DETECTORS = 944, CHUNK_HEADER = 12, IMAGE_SUBHEADER = 16;
+const TYPE_HEADER = 2, TYPE_IMAGE = 3, TYPE_SOFTWARE = 32;
+const KEY = [3, 5, 2, 7], AIR = 0xe370, NO_DATA = 0xffff;
+const MIN_DET = 200, MAX_DET = 1500, LINES_PER_CHUNK = 128;
+const rol8 = (x, s) => ((x << s) | (x >> (8 - s))) & 0xff;
+const ROL = KEY.map(k => { const t = new Uint8Array(256); for (let i = 0; i < 256; i++) t[i] = rol8(i, k); return t; });
+function unscramble(src, absOffset) {
+  const out = new Uint8Array(src.length);
+  for (let k = 0; k < 4; k++) { const t = ROL[k]; for (let i = (k - absOffset % 4 + 4) % 4; i < src.length; i += 4) out[i] = t[src[i]]; }
+  return out;
+}
+function readChunks(u8) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength), starts = [];
+  for (let i = 0; i + CHUNK_HEADER <= u8.length; i++)
+    if (u8[i] === 0x11 && u8[i + 1] === 0x11 && u8[i + 2] === 0xff && u8[i + 3] === 0xff && dv.getUint32(i + 4, true) < 256) starts.push(i);
+  return starts.map((a, k) => {
+    const b = k + 1 < starts.length ? starts[k + 1] : u8.length;
+    return { offset: a, type: dv.getUint32(a + 4, true), version: dv.getUint32(a + 8, true), body: unscramble(u8.subarray(a + CHUNK_HEADER, b), a + CHUNK_HEADER) };
+  });
+}
+function utf16Strings(body) {
+  const out = new Map();
+  for (let i = 0; i + 3 < body.length; i += 2) {
+    let j = i; while (j + 1 < body.length && body[j] >= 0x20 && body[j] <= 0x7e && body[j + 1] === 0) j += 2;
+    if (j - i >= 4) { out.set(i, String.fromCharCode(...Array.from({ length: (j - i) / 2 }, (_, n) => body[i + 2 * n]))); i = j; }
+  }
+  return out;
+}
+function breakpoints(t) {
+  if (!/^\d+(,\d+)+$/.test(t)) return null;
+  const v = t.split(",").map(Number);
+  return v.every((x, i) => i === 0 || v[i - 1] < x) ? v : null;
+}
+function parseHeader(c, info) {
+  const b = c.body, dv = new DataView(b.buffer, b.byteOffset, b.byteLength), n = Math.min(b.length, 64) >> 2;
+  const w = Array.from({ length: n }, (_, i) => dv.getUint32(4 * i, true));
+  info.headerVersion = c.version;
+  // "4 bytes/pixel, 16 bits, N detectors": offset 32 in the 2013 layout, 36 in the 2021 layout.
+  let k = 2;
+  for (; k < n - 2; k++) if ([2, 4, 8].includes(w[k]) && [8, 12, 14, 16].includes(w[k + 1]) && w[k + 2] >= MIN_DET && w[k + 2] <= MAX_DET) break;
+  if (k >= n - 2) { info.notes.push("scan header layout not recognised"); return; }
+  [info.bytesPerPixel, info.bits, info.detectors] = [w[k], w[k + 1], w[k + 2]];
+  const shift = 4 * k - 32, str = utf16Strings(b);
+  info.lines = w[1] || null;
+  info.tag = str.get(48 + shift) || ""; info.user = str.get(90 + shift) || "";
+  info.serial = str.get(568 + shift) || ""; info.site = str.get(772 + shift) || "";
+  for (const t of str.values()) {
+    if (!info.model && /^\d{3}[A-Z][A-Z0-9]*$/.test(t)) info.model = t;
+    if (!info.path && /^[A-Za-z]:\\/.test(t)) info.path = t;
+  }
+  const bps = [...str.entries()].sort((x, y) => x[0] - y[0]).map(([, t]) => breakpoints(t)).filter(Boolean);
+  if (bps.length >= 2) info.geometry = [bps[bps.length - 2], bps[bps.length - 1]];
+  const o = 348 + shift;
+  if (b.length >= o + 16) {
+    const u = i => dv.getUint16(o + 2 * i, true), y = u(0);
+    if (y >= 1990 && y <= 2100) { const t = new Date(y, u(1) - 1, u(3), u(4), u(5), u(6), u(7)); if (!isNaN(t)) info.time = t; }
+  }
+}
+function parseInfo(chunks) {
+  const info = { notes: [], tag: "", user: "", model: "", serial: "", site: "", path: "", software: "", time: null, geometry: null, detectors: null, lines: null };
+  for (const c of chunks) {
+    if (c.type === TYPE_HEADER && info.detectors === null) parseHeader(c, info);
+    else if (c.type === TYPE_SOFTWARE && !info.software) {
+      const s = utf16Strings(c.body).values().next().value || "";
+      info.software = s.includes(":") ? s.slice(s.indexOf(":") + 1).trim() : s;
+    }
+  }
+  return info;
+}
+function widthFromSubheaders(images) {
+  const ws = new Set();
+  for (const c of images) {
+    const dv = new DataView(c.body.buffer, c.body.byteOffset, 8), bytes = dv.getUint32(0, true), lines = dv.getUint32(4, true);
+    if (!lines || bytes !== c.body.length - IMAGE_SUBHEADER || bytes % (4 * lines)) return null;
+    ws.add(bytes / 4 / lines);
+  }
+  const [W] = ws; return ws.size === 1 && W >= MIN_DET && W <= MAX_DET ? W : null;
+}
+function widthFromChunks(chunkWords) {
+  if (chunkWords.length < 2) return null;
+  const full = chunkWords.slice(0, -1), last = chunkWords[chunkWords.length - 1];
+  if (full.some(w => w !== full[0]) || full[0] % LINES_PER_CHUNK) return null;
+  const W = full[0] / LINES_PER_CHUNK;
+  return W < MIN_DET || W > MAX_DET || last % W ? null : W;
+}
 function detectWidth(A) {
-  // A line of N detectors means pixel i and pixel i+N are neighbours: pick the N where they differ least.
+  // Last resort: a line of N detectors means pixel i and pixel i+N are neighbours.
   const n = A.length, k0 = Math.min(60000, n);
   let best = null, bestDiv = null;
   for (let W = MIN_DET; W <= MAX_DET && W < n; W++) {
     const k = Math.min(k0, n - W); let s = 0;
-    for (let i = 0; i < k; i += 2) s += Math.abs(A[i + W] - A[i]);
+    for (let i = 0; i < k; i += 2) s += Math.abs((A[i + W] >> 8) - (A[i] >> 8));
     const score = s / Math.ceil(k / 2);
     if (!best || score < best.score) best = { W, score };
     if (n % W === 0 && (!bestDiv || score < bestDiv.score)) bestDiv = { W, score };
   }
-  // Prefer a width that divides the pixel count exactly, unless it is clearly worse.
   if (bestDiv && bestDiv.score <= best.score * 1.15) return bestDiv.W;
   return best ? best.W : REF_DETECTORS;
 }
-const rol8 = (x, s) => ((x << s) | (x >> (8 - s))) & 0xff;
-const ROL_A = new Uint8Array(256), ROL_B = new Uint8Array(256);
-for (let i = 0; i < 256; i++) { ROL_A[i] = rol8(i, ROT_A); ROL_B[i] = rol8(i, ROT_B); }
-
-function decodeRCF(buffer) {
-  const u8 = new Uint8Array(buffer), dv = new DataView(buffer);
-  const starts = [];
-  for (let i = 0; i + 8 <= u8.length; i++) {
-    if (u8[i] === 0x11 && u8[i + 1] === 0x11 && u8[i + 2] === 0xff && u8[i + 3] === 0xff) {
-      if (dv.getUint32(i + 4, true) < 256) starts.push(i); // chunk type sanity check
-    }
+function geometryIndex(src, dst, det) {
+  // Display row -> stored detector (piecewise linear, nearest neighbour), or null for the identity.
+  if (src.length !== dst.length || src.join() === dst.join() || src[0] !== 0 || dst[0] !== 0 || src[src.length - 1] !== det) return null;
+  const rows = dst[dst.length - 1], idx = new Int32Array(rows);
+  for (let r = 0, j = 0; r < rows; r++) {
+    while (j < dst.length - 2 && r + 0.5 >= dst[j + 1]) j++;
+    const p = src[j] + (r + 0.5 - dst[j]) * (src[j + 1] - src[j]) / (dst[j + 1] - dst[j]);
+    idx[r] = Math.max(0, Math.min(det - 1, Math.floor(p)));
   }
-  starts.push(u8.length);
-  const parts = [];
-  for (let k = 0; k < starts.length - 1; k++) {
-    const a = starts[k], b = starts[k + 1];
-    if (dv.getUint32(a + 4, true) === IMAGE_TYPE) parts.push(u8.subarray(a + HEADER, b));
-  }
-  if (!parts.length) throw new Error("No image data found. This may not be a Rapiscan RCF file.");
-  const total = parts.reduce((s, p) => s + p.length, 0);
-  const words = Math.floor(total / 4);
+  return idx;
+}
+function decodeRCF(buffer, useGeometry = true) {
+  const chunks = readChunks(new Uint8Array(buffer)), info = parseInfo(chunks);
+  const images = chunks.filter(c => c.type === TYPE_IMAGE);
+  if (!images.length) throw new Error("No image data found. This may not be a Rapiscan RCF file.");
+  const parts = images.map(c => c.body.subarray(IMAGE_SUBHEADER));
+  const words = Math.floor(parts.reduce((s, p) => s + p.length, 0) / 4);
   if (words < MIN_DET * 2) throw new Error("The image data in this file is too small to display.");
-  const payload = new Uint8Array(total);
-  let off = 0; for (const p of parts) { payload.set(p, off); off += p.length; }
-  const Afull = new Uint8Array(words), Bfull = new Uint8Array(words);
-  for (let i = 0; i < words; i++) { Afull[i] = ROL_A[payload[4 * i + 1]]; Bfull[i] = ROL_B[payload[4 * i + 3]]; }
-  const det = detectWidth(Afull), lines = Math.floor(words / det);
-  const A = Afull.subarray(0, lines * det), B = Bfull.subarray(0, lines * det);
-  return { lines, det, A, B };
+  const Afull = new Uint16Array(words), Bfull = new Uint16Array(words);
+  let i = 0;
+  for (const p of parts) for (let o = 0; o + 3 < p.length && i < words; o += 4, i++) {
+    Afull[i] = p[o] | (p[o + 1] << 8); Bfull[i] = p[o + 2] | (p[o + 3] << 8);
+  }
+  let det, how;
+  if (info.detectors) { det = info.detectors; how = "scan header"; }
+  else if ((det = widthFromSubheaders(images)) !== null) how = "image chunk headers";
+  else if ((det = widthFromChunks(parts.map(p => p.length >> 2))) !== null) how = "chunk layout";
+  else { det = detectWidth(Afull); how = "estimated from data"; }
+  const lines = Math.floor(words / det);
+  if (words % det) how += `, ${words % det} trailing px dropped`;
+  // Display rows: optional geometry map, then flip so row 0 is the top of the tunnel (like the PNG export).
+  const geo = useGeometry && info.geometry ? geometryIndex(info.geometry[0], info.geometry[1], det) : null;
+  const rows = geo ? geo.length : det, rowDet = new Int32Array(rows);
+  for (let r = 0; r < rows; r++) { const k = rows - 1 - r; rowDet[r] = geo ? geo[k] : k; }
+  const A = new Uint16Array(lines * rows), B = new Uint16Array(lines * rows);
+  for (let l = 0; l < lines; l++) for (let r = 0; r < rows; r++) {
+    const s = l * det + rowDet[r]; A[l * rows + r] = Afull[s]; B[l * rows + r] = Bfull[s];
+  }
+  return { lines, det: rows, stored: det, rowDet, geometry: !!geo, how, info, A, B };
 }
 function smoothness(arr, lines, det) {
   let s = 0, n = 0;
-  for (let l = 0; l < lines; l += 3) for (let d = 1; d < det; d++) { s += Math.abs(arr[l * det + d] - arr[l * det + d - 1]); n++; }
+  for (let l = 0; l < lines; l += 3) for (let d = 1; d < det; d++) { s += Math.abs((arr[l * det + d] >> 8) - (arr[l * det + d - 1] >> 8)); n++; }
   return s / n;
 }
 function airLevel(arr) {
-  const h = new Uint32Array(256); for (const v of arr) h[v]++;
-  let best = 1; for (let i = 1; i < 256; i++) if (h[i] > h[best]) best = i;
-  return best;
+  // 0xE370 when the scan follows the scanner's normalisation, otherwise the histogram peak.
+  const h = new Uint32Array(256); for (const v of arr) h[v >> 8]++;
+  h[0] = h[255] = 0;
+  let best = 1; for (let i = 1; i < 255; i++) if (h[i] > h[best]) best = i;
+  return best === AIR >> 8 ? AIR : best * 256 + 128;
 }
 function prepare(buffer) {
   const s = decodeRCF(buffer);
   const n = s.A.length, airA = airLevel(s.A), airB = airLevel(s.B);
   const attA = new Float32Array(n), attB = new Float32Array(n), ratio = new Float32Array(n);
-  const LA = new Float32Array(256), LB = new Float32Array(256);
-  for (let v = 0; v < 256; v++) { LA[v] = -Math.log(Math.max(v, 1) / airA); LB[v] = -Math.log(Math.max(v, 1) / airB); }
+  const LA = new Float32Array(65536), LB = new Float32Array(65536);
+  for (let v = 0; v < 65536; v++) { LA[v] = -Math.log(Math.max(v, 1) / airA); LB[v] = -Math.log(Math.max(v, 1) / airB); }
   for (let i = 0; i < n; i++) {
+    if (s.A[i] === NO_DATA && s.B[i] === NO_DATA) { attA[i] = attB[i] = ratio[i] = NaN; continue; }
     const a = LA[s.A[i]], b = LB[s.B[i]];
     attA[i] = a; attB[i] = b; ratio[i] = b > 0.03 ? a / b : NaN;
   }
   return { ...s, attA, attB, ratio, airA, airB, smooth: [smoothness(s.A, s.lines, s.det), smoothness(s.B, s.lines, s.det)] };
+}
+function infoLines(s) {
+  const i = s.info, fmtTs = t => `${fmtDay(t)} ${fmtTime(t)}`;
+  return [
+    ["Scanner", [i.model, i.serial && `#${i.serial}`].filter(Boolean).join(" ")],
+    ["Scan time", i.time ? fmtTs(i.time) : ""], ["Tag", i.tag], ["User", i.user], ["Site", i.site],
+    ["Software", i.software], ["Original path", i.path],
+    ["Decoded", `${s.lines} lines × ${s.stored} detectors (${s.how})${s.geometry ? `, geometry map → ${s.det} rows` : ""}`],
+    ["Geometry", i.geometry ? `${i.geometry[0].join(",")} → ${i.geometry[1].join(",")}` : ""],
+    ["Air level", `A ${s.airA}, B ${s.airB}`],
+  ].filter(([, v]) => v);
 }
 
 // ---------- Colour maps ----------
@@ -324,12 +435,12 @@ const CMAPS = {
   inferno: ramp([[0, 0, 4], [66, 10, 104], [147, 38, 103], [221, 81, 58], [252, 165, 10], [252, 255, 164]]),
   diverge: ramp([[33, 102, 172], [146, 197, 222], [247, 247, 247], [244, 165, 130], [178, 24, 43]]),
 };
-const MODE_RANGE = { a: [0, 255], b: [0, 255], attA: [-0.2, 3], attB: [-0.2, 3], ratio: [0.5, 2] };
+const MODE_RANGE = { a: [0, 65535], b: [0, 65535], attA: [-0.2, 3], attB: [-0.2, 3], ratio: [0.5, 2] };
 
 // ---------- State ----------
 const st = {
   entries: [], order: [], curId: null, scan: null, group: "folder", filter: "", openKeys: new Set(),
-  cache: new Map(), mode: "a", cmap: "gray", lo: 0, hi: 255, windowSet: false, rot: 0, zoom: "fit", roi: null, rows: [],
+  cache: new Map(), mode: "a", cmap: "gray", lo: 0, hi: 65535, windowSet: false, rot: 0, zoom: "fit", roi: null, rows: [],
   tool: matchMedia("(pointer: coarse)").matches ? "pan" : "select",
 };
 const CACHE_MAX = 12;
@@ -341,16 +452,37 @@ const fmt = (v, d = 3) => (v === undefined || Number.isNaN(v)) ? "–" : v.toFix
 
 // ---------- Adding files ----------
 let nextId = 1;
-function addFiles(items) {
-  const known = new Set(st.entries.map(e => e.key));
+// Files renamed by hand ("device A.RCF") have no timestamp in their name: read it from the scan
+// header up front (it starts at byte 52 and is ~9 KB), so the list is sorted once and never jumps.
+const HEADER_PEEK = 32768;
+async function readHeaderTimes(entries) {
+  const queue = entries.filter(e => !e.meta.ts);
+  const worker = async () => {
+    for (let e; (e = queue.shift());) {
+      try {
+        const info = parseInfo(readChunks(new Uint8Array(await e.file.slice(0, HEADER_PEEK).arrayBuffer())));
+        if (info.time) e.meta = { ...e.meta, ts: info.time, tag: e.meta.tag || info.tag, device: e.meta.device || info.serial };
+        e.meta.header = info;
+      } catch { /* the full decode will report the problem */ }
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+}
+async function addFiles(items) {
+  const known = new Set(st.entries.map(e => e.key)), fresh = [];
   let added = 0, other = 0;
   for (const { file, path } of items) {
     if (!/\.rcf$/i.test(file.name)) { other++; continue; }
     const key = `${path}/${file.name}/${file.size}`;
     if (known.has(key)) continue;
     known.add(key);
-    st.entries.push({ id: nextId++, key, file, path, name: file.name, meta: parseName(file.name), error: null });
-    added++;
+    const e = { id: nextId++, key, file, path, name: file.name, meta: parseName(file.name), error: null };
+    fresh.push(e); added++;
+  }
+  if (fresh.length) {
+    $("summary").textContent = `Reading ${fresh.length} scan header${fresh.length === 1 ? "" : "s"}…`;
+    await readHeaderTimes(fresh);
+    st.entries.push(...fresh);
   }
   if (added && st.entries.every(e => !e.path)) setGroup("date", false);
   $("summary").textContent = `${st.entries.length} scan${st.entries.length === 1 ? "" : "s"} loaded` +
@@ -495,10 +627,17 @@ function renderNode(node, depth, curEntry) {
       b.setAttribute("aria-current", e.id === st.curId ? "true" : "false");
       if (e.error) b.classList.add("err");
       const when = document.createElement("span"); when.className = "when";
-      if (e.meta.ts) when.textContent = st.group === "date" ? fmtTime(e.meta.ts) : `${fmtDay(e.meta.ts)} ${fmtTime(e.meta.ts).slice(0, 8)}`;
-      else { when.textContent = e.name; when.classList.add("other"); }
+      const stamp = e.meta.ts && (st.group === "date" ? fmtTime(e.meta.ts) : `${fmtDay(e.meta.ts)} ${fmtTime(e.meta.ts).slice(0, 8)}`);
+      let right = e.meta.tag;
+      if (e.meta.raw) when.textContent = stamp; // standard name: the timestamp is the label
+      else { // renamed file: keep its name, show the header time on the right
+        when.textContent = e.name.replace(/\.rcf$/i, "");
+        if (!e.meta.ts) when.classList.add("other");
+        right = e.meta.ts ? (st.group === "date" ? fmtTime(e.meta.ts).slice(0, 8) : `${fmtDay(e.meta.ts)} ${fmtTime(e.meta.ts).slice(0, 5)}`) : "";
+        if (e.meta.ts) b.title += `\n${fmtDay(e.meta.ts)} ${fmtTime(e.meta.ts)}${e.meta.tag ? " · " + e.meta.tag : ""}`;
+      }
       b.appendChild(when);
-      if (e.meta.tag) { const t = document.createElement("span"); t.className = "tag"; t.textContent = e.meta.tag; b.appendChild(t); }
+      if (right) { const t = document.createElement("span"); t.className = "tag"; t.textContent = right; b.appendChild(t); }
       b.onclick = () => select(e.id);
       li.appendChild(b); ul.appendChild(li);
     }
@@ -576,6 +715,7 @@ function showLoading(e) {
   $("loadingName").textContent = e.meta.ts ? `${fmtDay(e.meta.ts)} ${fmtTime(e.meta.ts)}` : e.name;
   $("loading").hidden = false;
   $("pix").innerHTML = "<dt>Line, detector</dt><dd>–</dd>";
+  $("scanInfo").innerHTML = "<dt>–</dt><dd></dd>";
   showRoi();
 }
 async function select(id) {
@@ -592,10 +732,15 @@ async function select(id) {
   if (s) prefetchAround(id);
   const warn = $("warn");
   if (e.error) {
-    st.scan = null; warn.hidden = false; warn.textContent = `${e.name}: ${e.error}`;
+    st.scan = null; warn.hidden = false; warn.textContent = `${e.name}: ${e.error}`; $("scanInfo").innerHTML = "<dt>–</dt><dd></dd>";
     $("wrap").hidden = true; $("empty").hidden = false; showRoi(); return;
   }
   st.scan = s;
+  const scanner = [s.info.model, s.info.serial && `#${s.info.serial}`].filter(Boolean).join(" ");
+  const extra = [scanner, `${s.lines} lines × ${s.stored} detectors${s.geometry ? ` → ${s.det} rows` : ""}`].filter(Boolean).join(" · ");
+  const base = e.meta.ts ? `${fmtDay(e.meta.ts)} ${fmtTime(e.meta.ts)}${e.path ? " · " + e.path : ""}` : (e.path || ""); // ts may come from the header
+  $("curMeta").textContent = base + (base ? " · " : "") + extra;
+  $("scanInfo").innerHTML = infoLines(s).map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`).join("");
   const bad = Math.max(...s.smooth) > 15;
   warn.hidden = !bad;
   if (bad) warn.textContent = `This scan looks noisier than expected after decoding (score ${s.smooth.map(v => v.toFixed(1)).join(" / ")}). The encoding may differ from the validated file; check the image before using the numbers.`;
@@ -724,7 +869,8 @@ function showRoi() {
 function showPixel(e) {
   const s = scan(); if (!s) return null;
   const [x, y] = clampDisp(s, ...evtDisp(e)), [l, d] = toSrc(s, x, y), i = l * s.det + d;
-  $("pix").innerHTML = `<dt>Line, detector</dt><dd>${l}, ${d}</dd>
+  // Detector = stored index (0 = bottom of the tunnel); with a geometry map several rows can share one.
+  $("pix").innerHTML = `<dt>Line, detector</dt><dd>${l}, ${s.rowDet[d]}</dd>${s.geometry ? `<dt>Display row</dt><dd>${d}</dd>` : ""}
     <dt>Channel A</dt><dd>${s.A[i]}</dd><dt>Channel B</dt><dd>${s.B[i]}</dd>
     <dt>Att A</dt><dd>${fmt(s.attA[i])}</dd><dt>Att B</dt><dd>${fmt(s.attB[i])}</dd><dt>Ratio A/B</dt><dd>${fmt(s.ratio[i])}</dd>`;
   return [x, y];
@@ -794,7 +940,7 @@ $("clearList").onclick = () => {
   prefetchGen++; $("loading").hidden = true;
   st.entries = []; st.cache.clear(); st.curId = null; st.scan = null; st.openKeys.clear();
   $("summary").textContent = "No scans loaded."; $("current").hidden = true; $("warn").hidden = true;
-  $("wrap").hidden = true; $("empty").hidden = false; renderTree(); showRoi();
+  $("wrap").hidden = true; $("empty").hidden = false; $("scanInfo").innerHTML = "<dt>–</dt><dd></dd>"; renderTree(); showRoi();
 };
 document.querySelectorAll("button[data-group]").forEach(b => b.onclick = () => setGroup(b.dataset.group));
 $("filter").oninput = e => { st.filter = e.target.value.trim().toLowerCase(); renderTree(); markCurrent(); };
@@ -823,7 +969,7 @@ function setTool(t) {
 document.querySelectorAll("button[data-tool]").forEach(b => b.onclick = () => setTool(b.dataset.tool));
 window.addEventListener("resize", () => { if (st.zoom === "fit") applyZoom(); });
 setTool(st.tool);
-setWindow(0, 255); updateLegend(); renderTree();
+setWindow(0, 65535); updateLegend(); renderTree();
 </script>
 </body>
 </html>
