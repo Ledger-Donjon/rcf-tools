@@ -365,12 +365,43 @@ function fromInput(files) {
     return { file: f, path: rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "" };
   });
 }
+const isRcfName = name => /\.rcf$/i.test(name);
+// Folder picker: walks the folder itself and only opens .RCF files. A webkitdirectory <input> would
+// hand every file in the folder to the page (Chrome asks "Upload N files?"), so it is only the
+// fallback for browsers without showDirectoryPicker (Firefox, Safari).
+async function fromDirectoryPicker() {
+  let dir;
+  try { dir = await window.showDirectoryPicker({ id: "rcf", mode: "read" }); }
+  catch (err) { if (err && err.name === "AbortError") return null; throw err; }
+  const out = [];
+  async function walk(handle, path) {
+    for await (const entry of handle.values()) {
+      if (entry.kind === "directory") await walk(entry, `${path}/${entry.name}`);
+      else if (isRcfName(entry.name)) out.push({ file: await entry.getFile(), path });
+    }
+  }
+  $("summary").textContent = `Looking for .RCF files in ${dir.name}…`;
+  await walk(dir, dir.name);
+  return out;
+}
+async function openFolder() {
+  if (!window.showDirectoryPicker) { $("folderInput").click(); return; }
+  try {
+    const items = await fromDirectoryPicker();
+    if (items) addFiles(items);
+  } catch (err) {
+    // e.g. blocked in this context: fall back to the plain folder input
+    console.warn("showDirectoryPicker failed, using the folder input instead:", err);
+    $("folderInput").click();
+  }
+}
 async function fromDrop(dt) {
   const roots = [...dt.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
   if (!roots.length) return [...dt.files].map(f => ({ file: f, path: "" }));
   const out = [];
   async function walk(entry, prefix) {
     if (entry.isFile) {
+      if (!isRcfName(entry.name)) return; // never open other files
       out.push({ file: await new Promise((res, rej) => entry.file(res, rej)), path: prefix });
     } else if (entry.isDirectory) {
       const reader = entry.createReader(), p = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -751,7 +782,7 @@ $("copyBtn").onclick = async () => {
 };
 
 // ---------- Controls ----------
-$("openFolderBtn").onclick = () => $("folderInput").click();
+$("openFolderBtn").onclick = openFolder;
 $("openFilesBtn").onclick = () => $("fileInput").click();
 $("openMobileBtn").onclick = () => $("fileInput").click();
 $("folderInput").onchange = e => { addFiles(fromInput(e.target.files)); e.target.value = ""; };
