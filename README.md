@@ -45,6 +45,22 @@ python rcf_decode.py scan.RCF --info          # print the scan header only
 python rcf_decode.py scan.RCF --no-geometry   # keep the 920CX detectors as stored
 ```
 
+Rendered PNGs, identical to what the viewer shows for the same view and window:
+
+```bash
+python rcf_decode.py *.RCF --mode a attA ratio                 # Auto window per file
+python rcf_decode.py *.RCF --mode attA attB --window full --cmap inferno
+python rcf_decode.py *.RCF --mode a b --lo 20000 --hi 60000    # same window for every file
+```
+
+- `--mode a b attA attB ratio` writes one `<name>_<mode>.png` per view instead of the preview.
+- `--window auto` (default) is the viewer's **Auto window**, computed per file; `--window full` is the
+  whole slider range (0–65535 for channels, −0.2–3 for attenuation, 0.5–2 for the ratio).
+- `--lo` / `--hi` set the window in the units of the viewer's **Window low / high** sliders; use them to
+  compare files with one window. They need modes on the same scale.
+- `--cmap gray|grayInv|inferno|diverge` (default gray, diverge for the ratio).
+- Existing outputs are skipped; `--force` overwrites them.
+
 Earlier versions exported `uint8` channels (the high byte only) in file order, bottom of the tunnel
 first; use `chan_a[:, ::-1] >> 8` to compare with old exports of 618XR scans.
 

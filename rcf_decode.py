@@ -27,9 +27,13 @@ is NOT known: calibrate with a step wedge before doing quantitative physics.
 Usage:
     python rcf_decode.py file.RCF [more.RCF ...] --out outdir
     python rcf_decode.py file.RCF --info
+    python rcf_decode.py file.RCF --mode a attA ratio [--window full | --lo L --hi H] [--cmap inferno]
 Writes, per file: <name>.npz (chan_a, chan_b as uint16, shape lines x rows,
 row 0 = top of the tunnel, plus the header metadata) and <name>_preview.png
-(high byte of both channels side by side, lines left to right).
+(high byte of both channels side by side, lines left to right). With --mode,
+one <name>_<mode>.png per view instead of the preview, rendered like the
+viewer: same views, Auto window, slider units and colour maps. Existing
+outputs are skipped unless --force is given.
 """
 
 from __future__ import annotations
@@ -316,6 +320,85 @@ def attenuation(img: np.ndarray, air: float | None = None, mask: np.ndarray | No
     return out
 
 
+# ------------------------------------------------------------------ rendering
+# Same maths as rcf-viewer.html, so --mode/--window/--lo/--hi/--cmap give the
+# image the viewer shows with the same view, window sliders and colour map.
+
+MODES = ("a", "b", "attA", "attB", "ratio")
+MODE_LABEL = {"a": "channel A", "b": "channel B", "attA": "attenuation A",
+              "attB": "attenuation B", "ratio": "ratio A/B"}
+FULL_RANGE = {"a": (0.0, 65535.0), "b": (0.0, 65535.0), "attA": (-0.2, 3.0),
+              "attB": (-0.2, 3.0), "ratio": (0.5, 2.0)}  # the viewer's slider ranges
+MODE_SCALE = {"a": "channel", "b": "channel", "attA": "attenuation", "attB": "attenuation", "ratio": "ratio"}
+
+
+def _ramp(stops: list[tuple[int, int, int]]) -> np.ndarray:
+    lut = np.empty((256, 3), dtype=np.uint8)
+    span = len(stops) - 1
+    for i in range(256):
+        t = i / 255 * span
+        k = min(int(np.floor(t)), span - 1)
+        f = t - k
+        for c in range(3):
+            lut[i, c] = int(np.floor(stops[k][c] + (stops[k + 1][c] - stops[k][c]) * f + 0.5))
+    return lut
+
+
+CMAPS = {
+    "gray": _ramp([(0, 0, 0), (255, 255, 255)]),
+    "grayInv": _ramp([(255, 255, 255), (0, 0, 0)]),
+    "inferno": _ramp([(0, 0, 4), (66, 10, 104), (147, 38, 103), (221, 81, 58), (252, 165, 10), (252, 255, 164)]),
+    "diverge": _ramp([(33, 102, 172), (146, 197, 222), (247, 247, 247), (244, 165, 130), (178, 24, 43)]),
+}
+
+
+def view_values(scan: Scan, mode: str) -> np.ndarray:
+    """float32 (lines, rows) values of one view; NaN where the viewer leaves a pixel empty."""
+    a, b = scan.chan_a, scan.chan_b
+    if mode == "a":
+        return a.astype(np.float32)
+    if mode == "b":
+        return b.astype(np.float32)
+    mask = no_data(a, b)
+    att = {}
+    for name, img in (("attA", a), ("attB", b)):
+        lut = (-np.log(np.maximum(np.arange(65536, dtype=np.float64), 1.0) / air_level(img))).astype(np.float32)
+        att[name] = lut[img]
+        att[name][mask] = np.nan
+    if mode in att:
+        return att[mode]
+    if mode == "ratio":
+        out = np.full(a.shape, np.nan, dtype=np.float32)
+        np.divide(att["attA"], att["attB"], out=out, where=att["attB"] > 0.03)
+        return out
+    raise ValueError(f"unknown mode {mode}")
+
+
+def auto_window(values: np.ndarray, mode: str) -> tuple[float, float]:
+    """The viewer's Auto window: 0.5th-99.5th percentile (2nd-98th for the ratio)
+    of every 5th pixel, empty pixels skipped."""
+    sample = values.ravel()[::5]
+    sample = np.sort(sample[np.isfinite(sample)])
+    if sample.size == 0:
+        return FULL_RANGE[mode]
+    lo_p, hi_p = (0.02, 0.98) if mode == "ratio" else (0.005, 0.995)
+    pick = lambda p: float(sample[min(sample.size - 1, int(np.floor(p * sample.size)))])
+    lo, hi = pick(lo_p), pick(hi_p)
+    return (lo, lo + 1.0) if hi - lo < 1e-6 else (lo, hi)
+
+
+def render(values: np.ndarray, lo: float, hi: float, cmap: str) -> np.ndarray:
+    """RGB image, lines left to right and row 0 at the top (the viewer at rotation 0).
+    Empty pixels are mid grey."""
+    view = values.T.astype(np.float64)
+    finite = np.isfinite(view)
+    index = np.zeros(view.shape, dtype=np.int64)
+    index[finite] = np.clip(np.floor((view[finite] - lo) / max(hi - lo, 1e-9) * 255 + 0.5), 0, 255)
+    rgb = CMAPS[cmap][index]
+    rgb[~finite] = 128
+    return rgb
+
+
 # ------------------------------------------------------------------ CLI
 
 def describe(scan: Scan) -> list[tuple[str, str]]:
@@ -334,12 +417,19 @@ def describe(scan: Scan) -> list[tuple[str, str]]:
 
 
 def export(path: Path, args: argparse.Namespace) -> None:
-    scan = decode_scan(path, geometry=not args.no_geometry)
     if args.info:
         print(path.name)
-        for key, value in describe(scan):
+        for key, value in describe(decode_scan(path, geometry=not args.no_geometry)):
             print(f"  {key:14} {value}")
         return
+    npz = args.out / f"{path.stem}.npz"
+    pngs = {m: args.out / f"{path.stem}_{m}.png" for m in args.mode} if args.mode \
+        else {"preview": args.out / f"{path.stem}_preview.png"}
+    todo = [p for p in (npz, *pngs.values()) if args.force or not p.exists()]
+    if not todo:
+        print(f"{path.name}: skipped, outputs exist (use --force to overwrite)")
+        return
+    scan = decode_scan(path, geometry=not args.no_geometry)
     a, b = scan.chan_a, scan.chan_b
     sa, sb = check_decode(a), check_decode(b)
     flag = "" if max(sa, sb) < 15 else "  <-- SUSPICIOUS, check encoding"
@@ -347,16 +437,33 @@ def export(path: Path, args: argparse.Namespace) -> None:
     who = ", ".join(x for x in (i.model, i.time.isoformat(sep=" ", timespec="seconds") if i.time else "") if x)
     print(f"{path.name}: {a.shape[0]} lines x {a.shape[1]} px ({scan.how}{', ' + who if who else ''}), "
           f"smoothness A={sa:.1f} B={sb:.1f}{flag}")
-    meta = {k: v for k, v in asdict(i).items() if v not in (None, "", [])}
-    if i.time:
-        meta["time"] = i.time.isoformat(timespec="milliseconds")
-    if i.geometry:
-        meta["geometry"] = f"{','.join(map(str, i.geometry[0]))} -> {','.join(map(str, i.geometry[1]))}"
-    np.savez_compressed(args.out / f"{path.stem}.npz", chan_a=a, chan_b=b,
-                        detectors_stored=scan.detectors, geometry_applied=scan.geometry_applied,
-                        **{f"meta_{k}": str(v) for k, v in meta.items()})
-    preview = np.hstack([a.T >> 8, b.T >> 8]).astype(np.uint8)
-    Image.fromarray(preview).save(args.out / f"{path.stem}_preview.png")
+    if npz in todo:
+        meta = {k: v for k, v in asdict(i).items() if v not in (None, "", [])}
+        if i.time:
+            meta["time"] = i.time.isoformat(timespec="milliseconds")
+        if i.geometry:
+            meta["geometry"] = f"{','.join(map(str, i.geometry[0]))} -> {','.join(map(str, i.geometry[1]))}"
+        np.savez_compressed(npz, chan_a=a, chan_b=b,
+                            detectors_stored=scan.detectors, geometry_applied=scan.geometry_applied,
+                            **{f"meta_{k}": str(v) for k, v in meta.items()})
+    for mode, png in pngs.items():
+        if png not in todo:
+            print(f"  {png.name}: skipped, exists (use --force to overwrite)")
+            continue
+        if mode == "preview":
+            Image.fromarray(np.hstack([a.T >> 8, b.T >> 8]).astype(np.uint8)).save(png)
+            continue
+        values = view_values(scan, mode)
+        if args.lo is not None:
+            lo, hi = args.lo, args.hi
+        elif args.window == "full":
+            lo, hi = FULL_RANGE[mode]
+        else:
+            lo, hi = auto_window(values, mode)
+        cmap = args.cmap or ("diverge" if mode == "ratio" else "gray")
+        Image.fromarray(render(values, lo, hi, cmap), "RGB").save(png)
+        digits = 0 if MODE_SCALE[mode] == "channel" else 3
+        print(f"  {png.name}: {MODE_LABEL[mode]}, window {lo:.{digits}f} .. {hi:.{digits}f}, {cmap}")
 
 
 def main() -> int:
@@ -366,7 +473,28 @@ def main() -> int:
     ap.add_argument("--info", action="store_true", help="print the scan header and write nothing")
     ap.add_argument("--no-geometry", action="store_true",
                     help="do not apply the header's detector-to-display map (only changes 920CX scans)")
+    ap.add_argument("--mode", nargs="+", choices=MODES, metavar="MODE",
+                    help="write one rendered PNG per view, <name>_<mode>.png, instead of the preview: "
+                         "a, b (channels), attA, attB (attenuation), ratio (attA/attB)")
+    ap.add_argument("--cmap", choices=tuple(CMAPS),
+                    help="colour map for --mode PNGs (default: gray, diverge for ratio)")
+    ap.add_argument("--window", choices=("auto", "full"),
+                    help="auto (default): the viewer's Auto window, per file; full: the whole slider "
+                         "range (0-65535 for channels, -0.2-3 for attenuation, 0.5-2 for the ratio)")
+    ap.add_argument("--lo", type=float, help="fixed window low, in the units of the viewer's sliders (with --hi)")
+    ap.add_argument("--hi", type=float, help="fixed window high (with --lo)")
+    ap.add_argument("--force", action="store_true", help="overwrite existing outputs (default: skip them)")
     args = ap.parse_args()
+    if (args.lo is None) != (args.hi is None):
+        ap.error("--lo and --hi must be given together")
+    if args.lo is not None and args.hi < args.lo:
+        ap.error("--hi must be greater than or equal to --lo")
+    if args.lo is not None and args.window:
+        ap.error("use either --window or --lo/--hi")
+    if not args.mode and (args.cmap or args.window or args.lo is not None):
+        ap.error("--cmap, --window and --lo/--hi apply to --mode PNGs; add --mode")
+    if args.lo is not None and len({MODE_SCALE[m] for m in args.mode}) > 1:
+        ap.error("--lo/--hi need modes on the same scale (a b, attA attB, or ratio)")
     if not args.info:
         args.out.mkdir(parents=True, exist_ok=True)
 
