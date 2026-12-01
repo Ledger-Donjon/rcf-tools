@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import re
 import struct
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -244,9 +245,12 @@ def decode_scan(path: Path, geometry: bool = True) -> Scan:
     info = parse_info(chunks)
     images = [c for c in chunks if c.type == TYPE_IMAGE]
     if not images:
-        raise ValueError(f"{path.name}: no image chunks (type {TYPE_IMAGE}) found")
+        raise ValueError(f"no image chunks (type {TYPE_IMAGE}) found; this may not be an RCF file")
     payload = b"".join(c.body[IMAGE_SUBHEADER:] for c in images)
-    pixels = np.frombuffer(payload[: len(payload) // 4 * 4], dtype="<u2").reshape(-1, 2)
+    words = len(payload) // 4
+    if words < MIN_DET * 2:
+        raise ValueError(f"image data too small to decode ({words} px)")
+    pixels = np.frombuffer(payload[: words * 4], dtype="<u2").reshape(-1, 2)
     a, b = pixels[:, 0], pixels[:, 1]
     if info.detectors:
         det, how = info.detectors, "scan header"
@@ -256,7 +260,13 @@ def decode_scan(path: Path, geometry: bool = True) -> Scan:
         how = "chunk layout"
     else:
         det, how = detect_width(a), "estimated from data"
-    lines = len(a) // det
+    lines = words // det
+    if lines == 0:
+        raise ValueError(f"{det} detectors per line is more than the {words} px in the file")
+    if words % det:
+        how += f", {words % det} trailing px dropped"
+    if info.lines and info.lines != lines:
+        how += f", header says {info.lines} lines"
     a, b = a[: lines * det].reshape(lines, det), b[: lines * det].reshape(lines, det)
     applied = False
     if geometry and info.geometry and (index := geometry_index(*info.geometry, det)) is not None:
@@ -289,13 +299,20 @@ def air_level(img: np.ndarray) -> int:
     return AIR if peak == AIR >> 8 else peak * 256 + 128
 
 
-def attenuation(img: np.ndarray, air: float | None = None) -> np.ndarray:
-    """-ln(I / I_air), NaN where the sample is 0xFFFF (no data). air defaults to `air_level`."""
+def no_data(chan_a: np.ndarray, chan_b: np.ndarray) -> np.ndarray:
+    """Pixels without data: 0xFFFF in both channels (a single 0xFFFF is a valid bright sample)."""
+    return (chan_a == NO_DATA) & (chan_b == NO_DATA)
+
+
+def attenuation(img: np.ndarray, air: float | None = None, mask: np.ndarray | None = None) -> np.ndarray:
+    """-ln(I / I_air). air defaults to `air_level`; pixels in `mask` (e.g.
+    `no_data(chan_a, chan_b)`) are set to NaN, as in the viewer."""
     f = img.astype(float)
     if air is None:
         air = air_level(img)
     out = -np.log(np.clip(f, 1, None) / air)
-    out[img == NO_DATA] = np.nan
+    if mask is not None:
+        out[mask] = np.nan
     return out
 
 
@@ -316,7 +333,33 @@ def describe(scan: Scan) -> list[tuple[str, str]]:
     return [(k, v) for k, v in rows if v] + [("Note", n) for n in i.notes]
 
 
-def main() -> None:
+def export(path: Path, args: argparse.Namespace) -> None:
+    scan = decode_scan(path, geometry=not args.no_geometry)
+    if args.info:
+        print(path.name)
+        for key, value in describe(scan):
+            print(f"  {key:14} {value}")
+        return
+    a, b = scan.chan_a, scan.chan_b
+    sa, sb = check_decode(a), check_decode(b)
+    flag = "" if max(sa, sb) < 15 else "  <-- SUSPICIOUS, check encoding"
+    i = scan.info
+    who = ", ".join(x for x in (i.model, i.time.isoformat(sep=" ", timespec="seconds") if i.time else "") if x)
+    print(f"{path.name}: {a.shape[0]} lines x {a.shape[1]} px ({scan.how}{', ' + who if who else ''}), "
+          f"smoothness A={sa:.1f} B={sb:.1f}{flag}")
+    meta = {k: v for k, v in asdict(i).items() if v not in (None, "", [])}
+    if i.time:
+        meta["time"] = i.time.isoformat(timespec="milliseconds")
+    if i.geometry:
+        meta["geometry"] = f"{','.join(map(str, i.geometry[0]))} -> {','.join(map(str, i.geometry[1]))}"
+    np.savez_compressed(args.out / f"{path.stem}.npz", chan_a=a, chan_b=b,
+                        detectors_stored=scan.detectors, geometry_applied=scan.geometry_applied,
+                        **{f"meta_{k}": str(v) for k, v in meta.items()})
+    preview = np.hstack([a.T >> 8, b.T >> 8]).astype(np.uint8)
+    Image.fromarray(preview).save(args.out / f"{path.stem}_preview.png")
+
+
+def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="+", type=Path)
     ap.add_argument("--out", type=Path, default=Path("decoded"))
@@ -327,31 +370,17 @@ def main() -> None:
     if not args.info:
         args.out.mkdir(parents=True, exist_ok=True)
 
+    failed = 0
     for path in args.files:
-        scan = decode_scan(path, geometry=not args.no_geometry)
-        if args.info:
-            print(path.name)
-            for key, value in describe(scan):
-                print(f"  {key:14} {value}")
-            continue
-        a, b = scan.chan_a, scan.chan_b
-        sa, sb = check_decode(a), check_decode(b)
-        flag = "" if max(sa, sb) < 15 else "  <-- SUSPICIOUS, check encoding"
-        i = scan.info
-        who = ", ".join(x for x in (i.model, i.time.isoformat(sep=" ", timespec="seconds") if i.time else "") if x)
-        print(f"{path.name}: {a.shape[0]} lines x {a.shape[1]} px ({scan.how}{', ' + who if who else ''}), "
-              f"smoothness A={sa:.1f} B={sb:.1f}{flag}")
-        meta = {k: v for k, v in asdict(i).items() if v not in (None, "", [])}
-        if i.time:
-            meta["time"] = i.time.isoformat(timespec="milliseconds")
-        if i.geometry:
-            meta["geometry"] = f"{','.join(map(str, i.geometry[0]))} -> {','.join(map(str, i.geometry[1]))}"
-        np.savez_compressed(args.out / f"{path.stem}.npz", chan_a=a, chan_b=b,
-                            detectors_stored=scan.detectors, geometry_applied=scan.geometry_applied,
-                            **{f"meta_{k}": str(v) for k, v in meta.items()})
-        preview = np.hstack([a.T >> 8, b.T >> 8]).astype(np.uint8)
-        Image.fromarray(preview).save(args.out / f"{path.stem}_preview.png")
+        try:
+            export(path, args)
+        except (OSError, ValueError) as exc:  # keep going with the other files
+            failed += 1
+            print(f"{path.name}: ERROR: {exc}", file=sys.stderr)
+    if failed:
+        print(f"{failed} of {len(args.files)} file(s) failed", file=sys.stderr)
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
